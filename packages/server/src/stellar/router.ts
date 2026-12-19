@@ -1,6 +1,7 @@
 import { FUTURENET, PUBLIC, TESTNET } from '@lumen/core';
 import { logger } from '../utils/logger';
 import { metrics } from '../utils/metrics';
+import { redactForLog } from '../utils/redact';
 
 export type EndpointKind = 'horizon' | 'soroban';
 
@@ -89,6 +90,143 @@ const DEFAULT_PROBE_INTERVAL_MS = 15_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_RETRIES = 3;
 
+/** Default maximum number of operations allowed in a submitted transaction. */
+export const DEFAULT_MAX_OPERATIONS = 100;
+
+export type TransactionValidationErrorCode =
+  | 'MAX_OPERATIONS_EXCEEDED'
+  | 'INVALID_TRANSACTION'
+  | 'FEE_BUMP_INNER_MISSING'
+  | 'FEE_BUMP_OUTER_INVALID'
+  | 'FEE_BUMP_INNER_INVALID'
+  | 'FEE_BUMP_INNER_NOT_FEE_BUMP'
+  | 'FEE_BUMP_INNER_SIGNATURE_MISMATCH';
+
+/** Typed error thrown when a transaction fails pre-submission validation. */
+export class TransactionValidationError extends Error {
+  readonly code: TransactionValidationErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: TransactionValidationErrorCode,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'TransactionValidationError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/** Minimal structural view of a transaction envelope used for validation. */
+export interface TransactionEnvelopeLike {
+  operations?: unknown[];
+  feeBump?: boolean;
+  innerTransaction?: TransactionEnvelopeLike | null;
+  signatures?: unknown[];
+  sourceAccount?: string;
+  feeSource?: string;
+  maxFee?: string | number;
+}
+
+export interface TransactionValidationOptions {
+  /** Maximum number of operations permitted. Defaults to DEFAULT_MAX_OPERATIONS. */
+  maxOperations?: number;
+}
+
+/**
+ * Validate a transaction envelope before it is forwarded to the network.
+ *
+ * Enforces:
+ *  - the operation count does not exceed `maxOperations` (default 100);
+ *  - fee-bump transactions carry a valid outer envelope and an inner transaction;
+ *  - the inner transaction of a fee-bump is not itself a fee-bump.
+ *
+ * Throws a {@link TransactionValidationError} on any violation.
+ */
+export function validateTransactionEnvelope(
+  envelope: TransactionEnvelopeLike | null | undefined,
+  options: TransactionValidationOptions = {},
+): void {
+  if (!envelope || typeof envelope !== 'object') {
+    throw new TransactionValidationError(
+      'INVALID_TRANSACTION',
+      'Transaction envelope must be an object',
+    );
+  }
+
+  const maxOperations = options.maxOperations ?? DEFAULT_MAX_OPERATIONS;
+  if (!Number.isInteger(maxOperations) || maxOperations < 0) {
+    throw new TransactionValidationError(
+      'INVALID_TRANSACTION',
+      'maxOperations must be a non-negative integer',
+      { maxOperations },
+    );
+  }
+
+  if (envelope.feeBump) {
+    if (!envelope.innerTransaction || typeof envelope.innerTransaction !== 'object') {
+      throw new TransactionValidationError(
+        'FEE_BUMP_INNER_MISSING',
+        'Fee-bump transaction is missing its inner transaction',
+      );
+    }
+    if (envelope.innerTransaction.feeBump) {
+      throw new TransactionValidationError(
+        'FEE_BUMP_INNER_NOT_FEE_BUMP',
+        'Fee-bump inner transaction must not itself be a fee-bump',
+      );
+    }
+    if (envelope.maxFee === undefined || envelope.maxFee === null) {
+      throw new TransactionValidationError(
+        'FEE_BUMP_OUTER_INVALID',
+        'Fee-bump outer transaction is missing maxFee',
+      );
+    }
+    if (!envelope.feeSource) {
+      throw new TransactionValidationError(
+        'FEE_BUMP_OUTER_INVALID',
+        'Fee-bump outer transaction is missing feeSource',
+      );
+    }
+    if (!Array.isArray(envelope.signatures) || envelope.signatures.length === 0) {
+      throw new TransactionValidationError(
+        'FEE_BUMP_OUTER_INVALID',
+        'Fee-bump outer transaction must be signed',
+      );
+    }
+    if (
+      !Array.isArray(envelope.innerTransaction.signatures) ||
+      envelope.innerTransaction.signatures.length === 0
+    ) {
+      throw new TransactionValidationError(
+        'FEE_BUMP_INNER_INVALID',
+        'Fee-bump inner transaction must be signed',
+      );
+    }
+  }
+
+  const operations = envelope.feeBump
+    ? envelope.innerTransaction?.operations ?? []
+    : envelope.operations ?? [];
+
+  if (!Array.isArray(operations)) {
+    throw new TransactionValidationError(
+      'INVALID_TRANSACTION',
+      'Transaction operations must be an array',
+    );
+  }
+
+  if (operations.length > maxOperations) {
+    throw new TransactionValidationError(
+      'MAX_OPERATIONS_EXCEEDED',
+      `Transaction contains ${operations.length} operations, exceeding the maximum of ${maxOperations}`,
+      { operationCount: operations.length, maxOperations },
+    );
+  }
+}
+
 interface InternalEndpointState {
   endpoint: StellarEndpoint;
   healthy: boolean;
@@ -106,6 +244,8 @@ export interface StellarRequestOptions {
   body?: unknown;
   headers?: Record<string, string>;
   maxRetries?: number;
+  /** Maximum operations permitted for transaction submissions. */
+  maxOperations?: number;
 }
 
 export class FailoverStellarClient {
@@ -115,6 +255,7 @@ export class FailoverStellarClient {
   private readonly maxRetries: number;
   private readonly fetchImpl: typeof fetch;
   private readonly networkConfig: StellarNetworkConfig;
+  private readonly maxOperations: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private probing = false;
 
@@ -138,6 +279,7 @@ export class FailoverStellarClient {
     this.probeIntervalMs = opts.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.maxOperations = DEFAULT_MAX_OPERATIONS;
     this.fetchImpl = opts.fetchImpl ?? fetch;
 
     this.updateGauges();
@@ -264,6 +406,8 @@ export class FailoverStellarClient {
       throw new Error('No Stellar endpoints configured');
     }
 
+    this.validateSubmission(options);
+
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const attempts = Math.min(candidates.length, Math.max(1, maxRetries));
     let lastError: unknown = null;
@@ -305,6 +449,8 @@ export class FailoverStellarClient {
           url: state.endpoint.url,
           attempt: i + 1,
           error: err instanceof Error ? err.message : String(err),
+          headers: redactForLog(options.headers),
+          body: redactForLog(options.body),
         });
       }
     }
@@ -313,6 +459,26 @@ export class FailoverStellarClient {
     throw lastError instanceof Error
       ? lastError
       : new Error('All Stellar endpoints failed');
+  }
+
+  /**
+   * Validate transaction submission payloads before forwarding to the network.
+   * Non-transaction requests are passed through untouched.
+   */
+  private validateSubmission(options: StellarRequestOptions): void {
+    const body = options.body;
+    if (!body || typeof body !== 'object') return;
+
+    const record = body as Record<string, unknown>;
+    const envelope = (record.transaction ?? record.envelope ?? record.tx) as
+      | TransactionEnvelopeLike
+      | undefined;
+
+    if (envelope && typeof envelope === 'object') {
+      validateTransactionEnvelope(envelope, {
+        maxOperations: options.maxOperations ?? this.maxOperations,
+      });
+    }
   }
 
   private buildUrl(state: InternalEndpointState, options: StellarRequestOptions): string {

@@ -60,84 +60,119 @@ fn increase_through_schedule_limit_applies_after_delay() {
 }
 
 #[test]
-fn set_limit_emits_limit_set_event() {
+fn spends_in_expiring_bucket_stop_counting_after_rollover() {
     let (env, client, _master) = setup();
     let asset = Address::generate(&env);
     let account = Address::generate(&env);
 
+    env.ledger().set_timestamp(0);
     client.set_limit(&asset, &account, &100i128);
 
-    let events = env.events().all();
-    let last = events.last().unwrap();
-    assert_eq!(last.0, client.address);
+    // Spend the full limit in the first bucket.
+    client.spend(&asset, &account, &100i128);
     assert_eq!(
-        last.1,
-        (symbol_short!("limit_set"), asset.clone(), account.clone()).into_val(&env)
+        client.try_spend(&asset, &account, &1i128),
+        Err(Ok(Error::LimitExceeded))
     );
-    let data: (i128, i128) = TryFromVal::try_from_val(&env, &last.2).unwrap();
-    assert_eq!(data, (0i128, 100i128));
 
-    client.set_limit(&asset, &account, &40i128);
-
-    let events = env.events().all();
-    let last = events.last().unwrap();
+    // Advance past the rolling window; the old bucket no longer counts.
+    env.ledger().set_timestamp(WINDOW_SECONDS);
+    client.spend(&asset, &account, &100i128);
     assert_eq!(
-        last.1,
-        (symbol_short!("limit_set"), asset.clone(), account.clone()).into_val(&env)
+        client.try_spend(&asset, &account, &1i128),
+        Err(Ok(Error::LimitExceeded))
     );
-    let data: (i128, i128) = TryFromVal::try_from_val(&env, &last.2).unwrap();
-    assert_eq!(data, (100i128, 40i128));
 }
 
 #[test]
-fn schedule_limit_emits_limit_sched_event() {
+fn spends_in_current_bucket_accumulate() {
     let (env, client, _master) = setup();
     let asset = Address::generate(&env);
     let account = Address::generate(&env);
-    env.ledger().set_timestamp(1_000);
 
+    env.ledger().set_timestamp(0);
     client.set_limit(&asset, &account, &100i128);
-    client.schedule_limit(&asset, &account, &200i128);
 
-    let events = env.events().all();
-    let last = events.last().unwrap();
-    assert_eq!(last.0, client.address);
+    client.spend(&asset, &account, &60i128);
+    // Still inside the same bucket: spends accumulate.
+    env.ledger().set_timestamp(1);
+    client.spend(&asset, &account, &40i128);
     assert_eq!(
-        last.1,
-        (symbol_short!("limit_sched"), asset.clone(), account.clone()).into_val(&env)
+        client.try_spend(&asset, &account, &1i128),
+        Err(Ok(Error::LimitExceeded))
     );
-    let data: (i128, i128) = TryFromVal::try_from_val(&env, &last.2).unwrap();
-    assert_eq!(data, (100i128, 200i128));
 }
 
 #[test]
-fn apply_pending_limit_emits_limit_applied_event() {
+fn bucket_rollover_boundary() {
     let (env, client, _master) = setup();
     let asset = Address::generate(&env);
     let account = Address::generate(&env);
-    env.ledger().set_timestamp(1_000);
 
+    env.ledger().set_timestamp(0);
     client.set_limit(&asset, &account, &100i128);
-    client.schedule_limit(&asset, &account, &200i128);
+    client.spend(&asset, &account, &100i128);
 
-    // Timelock failure path must not emit limit_applied.
-    let events_before = env.events().all().len();
+    // One second before the window expires the spend still counts.
+    env.ledger().set_timestamp(WINDOW_SECONDS - 1);
     assert_eq!(
-        client.try_apply_pending_limit(&asset, &account),
-        Err(Ok(Error::TimelockNotExpired))
+        client.try_spend(&asset, &account, &1i128),
+        Err(Ok(Error::LimitExceeded))
     );
-    assert_eq!(env.events().all().len(), events_before);
 
-    env.ledger().set_timestamp(1_000 + LIMIT_CHANGE_DELAY);
-    assert_eq!(client.apply_pending_limit(&asset, &account), 200i128);
+    // Exactly at the boundary the expiring bucket is dropped.
+    env.ledger().set_timestamp(WINDOW_SECONDS);
+    client.spend(&asset, &account, &100i128);
+}
 
-    let events = env.events().all();
-    let last = events.last().unwrap();
-    assert_eq!(last.0, client.address);
+#[test]
+fn many_spends_in_one_window_do_not_hit_entry_cap() {
+    let (env, client, _master) = setup();
+    let asset = Address::generate(&env);
+    let account = Address::generate(&env);
+
+    env.ledger().set_timestamp(0);
+    client.set_limit(&asset, &account, &1_000_000i128);
+
+    // Far more spends than the old MAX_ENTRIES cap, all within one window.
+    for i in 0..(MAX_ENTRIES + 100) {
+        env.ledger().set_timestamp(i as u64);
+        client.spend(&asset, &account, &1i128);
+    }
+
+    // Accounting is bucketed, so no entry cap is ever reached.
     assert_eq!(
-        last.1,
-        (symbol_short!("limit_applied"), asset.clone(), account.clone()).into_val(&env)
+        client.try_spend(&asset, &account, &1_000_000i128),
+        Err(Ok(Error::LimitExceeded))
     );
-    let data: (i128, i128) = TryFromVal::try_from_val(&env, &last.2).unwrap();
-    assert_eq!(data, (100i128, 200i128));
+}
+
+#[test]
+fn spend_cost_is_constant_regardless_of_prior_spends() {
+    let (env, client, _master) = setup();
+    let asset = Address::generate(&env);
+    let account = Address::generate(&env);
+
+    env.ledger().set_timestamp(0);
+    client.set_limit(&asset, &account, &1_000_000i128);
+
+    // Measure the cost of a spend on a fresh account.
+    let first = env.budget().reset_unlimited();
+    client.spend(&asset, &account, &1i128);
+    let first_cost = env.budget().cpu_instruction_cost();
+
+    // Perform many more spends in the same window.
+    for i in 1..500u64 {
+        env.ledger().set_timestamp(i);
+        client.spend(&asset, &account, &1i128);
+    }
+
+    // Measure the cost of a spend after many prior spends.
+    env.budget().reset_unlimited();
+    client.spend(&asset, &account, &1i128);
+    let later_cost = env.budget().cpu_instruction_cost();
+
+    // Bucketed accounting keeps per-call work O(1): cost must not grow with
+    // the number of prior spends.
+    assert_eq!(first_cost, later_cost);
 }

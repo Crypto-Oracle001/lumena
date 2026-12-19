@@ -6,6 +6,32 @@ import { crypto } from "../crypto";
 import { NetworkError } from "../errors.js";
 import { retryStellar, type StellarRetryOptions } from "./retry.js";
 
+/**
+ * Default maximum number of operations permitted in a single submitted
+ * transaction. Mirrors the Stellar protocol's per-transaction operation limit.
+ */
+export const DEFAULT_MAX_OPERATIONS = 100;
+
+/**
+ * Error thrown when a transaction exceeds the configured maximum operation
+ * count and is rejected before submission.
+ */
+export class MaxOperationsExceededError extends Error {
+  /** The maximum number of operations allowed. */
+  readonly maxOperations: number;
+  /** The number of operations present in the rejected transaction. */
+  readonly operationCount: number;
+
+  constructor(operationCount: number, maxOperations: number) {
+    super(
+      `Transaction contains ${operationCount} operations, exceeding the maximum of ${maxOperations}`,
+    );
+    this.name = "MaxOperationsExceededError";
+    this.operationCount = operationCount;
+    this.maxOperations = maxOperations;
+  }
+}
+
 type HorizonServer = InstanceType<typeof Horizon.Server>;
 type RpcServer = InstanceType<typeof sorobanRpc.Server>;
 
@@ -153,6 +179,19 @@ export interface StellarClientOpts {
    * ```
    */
   retry?: StellarRetryOptions | false;
+
+  /**
+   * Maximum number of operations allowed in a single submitted transaction.
+   * Transactions exceeding this limit are rejected with a
+   * {@link MaxOperationsExceededError} before being sent to Horizon/RPC.
+   *
+   * @defaultValue `100`
+   * @example
+   * ```ts
+   * new StellarClient({ maxOperations: 50 });
+   * ```
+   */
+  maxOperations?: number;
 }
 
 /**
@@ -255,6 +294,8 @@ export class StellarClient {
   readonly sequenceCache?: SequenceNumberCache;
   /** Resolved retry policy, or `undefined` when retries are disabled. */
   readonly retryOptions?: StellarRetryOptions;
+  /** Maximum number of operations allowed per submitted transaction. */
+  readonly maxOperations: number;
 
   private readonly horizonEndpoints: HorizonEndpointState[];
   private readonly failureThreshold: number;
@@ -305,6 +346,37 @@ export class StellarClient {
     if (opts.retry !== false) {
       this.retryOptions = opts.retry ?? {};
     }
+
+    const maxOperations = opts.maxOperations ?? DEFAULT_MAX_OPERATIONS;
+    if (!Number.isInteger(maxOperations) || maxOperations < 1) {
+      throw new NetworkError("maxOperations must be a positive integer");
+    }
+    this.maxOperations = maxOperations;
+  }
+
+  /**
+   * Validates that a transaction does not exceed the configured maximum
+   * operation count. Throws a {@link MaxOperationsExceededError} when the
+   * limit is exceeded.
+   */
+  private enforceMaxOperations(transaction: { operations?: unknown[] }): void {
+    const count = Array.isArray(transaction.operations) ? transaction.operations.length : 0;
+    if (count > this.maxOperations) {
+      throw new MaxOperationsExceededError(count, this.maxOperations);
+    }
+  }
+
+  /**
+   * Submits a transaction to Horizon after enforcing the configured maximum
+   * operation count. Throws {@link MaxOperationsExceededError} before any
+   * network call when the transaction exceeds the limit.
+   */
+  async submitTransaction<T extends { operations?: unknown[] }>(transaction: T): Promise<T> {
+    this.enforceMaxOperations(transaction);
+    return this.withHorizonFailover(
+      (server) => server.submitTransaction(transaction as never) as Promise<T>,
+      "submit transaction",
+    );
   }
 
   /**

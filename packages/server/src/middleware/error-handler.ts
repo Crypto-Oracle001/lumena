@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { logger } from '../utils/logger';
+import { logger, redactSensitive } from '../utils/logger';
 
 /**
  * Patterns that may leak internal details (raw Stellar transaction hashes,
@@ -13,6 +13,12 @@ const SENSITIVE_PATTERNS: RegExp[] = [
   /\b[GC][A-Z2-7]{55}\b/g,
   // Stack trace frames
   /\n?\s*at\s+[^\n]+/g,
+  // Authorization header values (Bearer/Basic/etc.)
+  /\b(?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|basic|token)?\s*[^\s,;]+/gi,
+  // Bare Bearer tokens
+  /\bbearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  // Base64-encoded Stellar XDR payloads (signing payloads)
+  /\b[A-Za-z0-9+/]{40,}={0,2}\b/g,
 ];
 
 /**
@@ -62,15 +68,17 @@ export function errorHandler(
   const isProduction = process.env.NODE_ENV === 'production';
 
   // Structured logging keeps the full internal details server-side only.
-  logger.error(
-    {
-      err,
-      statusCode,
-      method: req.method,
-      path: req.path,
-    },
-    'Request error',
-  );
+  // Redact authorization headers and signing payloads before logging.
+  const logContext = redactSensitive({
+    err,
+    statusCode,
+    method: req.method,
+    path: req.path,
+    headers: req.headers,
+    body: req.body,
+  });
+
+  logger.error(logContext, 'Request error');
 
   res.status(statusCode).json(buildErrorResponse(err, statusCode, isProduction));
 }

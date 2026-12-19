@@ -32,6 +32,12 @@ export const REDACT_PATHS: readonly string[] = [
   'headers.Authorization',
   'req.headers.authorization',
   'req.headers.Authorization',
+  'proxy-authorization',
+  'Proxy-Authorization',
+  'headers.proxy-authorization',
+  'headers["proxy-authorization"]',
+  'req.headers.proxy-authorization',
+  'req.headers["proxy-authorization"]',
   'x-api-key',
   'X-Api-Key',
   'headers.x-api-key',
@@ -43,12 +49,17 @@ export const REDACT_PATHS: readonly string[] = [
   'req.headers.cookie',
   'set-cookie',
   'res.headers["set-cookie"]',
-  // Raw XDR envelopes
+  // Raw XDR envelopes and signing payloads
   'xdr',
+  'signedXdr',
   'body.xdr',
+  'body.signedXdr',
   'req.body.xdr',
+  'req.body.signedXdr',
   '*.xdr',
+  '*.signedXdr',
   '*.body.xdr',
+  '*.body.signedXdr',
   // Secret material
   'secret',
   'secretKey',
@@ -120,6 +131,144 @@ export const REDACT_PATHS: readonly string[] = [
   'stack',
 ];
 
+/**
+ * Header names (matched case-insensitively) that are always redacted.
+ */
+const SENSITIVE_HEADERS: readonly string[] = [
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'cookie',
+  'set-cookie',
+];
+
+/**
+ * Field names (matched case-insensitively) that are always redacted.
+ *
+ * Covers signing payloads (`xdr`, `signedXdr`, `signature`) and secret
+ * material (`secret`, `secretKey`, `seed`, `privateKey`, `mnemonic`,
+ * `password`, `apiKey`, `token`).
+ */
+const SENSITIVE_FIELDS: readonly string[] = [
+  'xdr',
+  'signedxdr',
+  'signature',
+  'secret',
+  'secretkey',
+  'seed',
+  'privatekey',
+  'mnemonic',
+  'password',
+  'apikey',
+  'token',
+];
+
+const SENSITIVE_HEADER_SET = new Set(SENSITIVE_HEADERS);
+const SENSITIVE_FIELD_SET = new Set(SENSITIVE_FIELDS);
+
+/**
+ * Options for {@link redactSensitive}.
+ */
+export interface RedactOptions {
+  /**
+   * Additional field names to redact, matched case-insensitively. Useful for
+   * app-specific secrets that are not in the built-in list.
+   */
+  extraFields?: readonly string[];
+  /**
+   * Additional header names to redact, matched case-insensitively.
+   */
+  extraHeaders?: readonly string[];
+  /**
+   * Maximum nesting depth to traverse. Deeper values are replaced with
+   * {@link REDACTED} (fail-closed) to avoid unbounded recursion. Defaults to
+   * `10`.
+   */
+  maxDepth?: number;
+}
+
+/**
+ * Recursively scrub sensitive headers and signing payload fields from an
+ * arbitrary value before it is logged.
+ *
+ * Behavior:
+ * - Header names in {@link SENSITIVE_HEADERS} (plus `options.extraHeaders`)
+ *   are matched case-insensitively and replaced with {@link REDACTED}.
+ * - Field names in {@link SENSITIVE_FIELDS} (plus `options.extraFields`) are
+ *   matched case-insensitively and replaced with {@link REDACTED}.
+ * - Nested objects and arrays are traversed; circular references are replaced
+ *   with {@link REDACTED}.
+ * - Values nested deeper than `options.maxDepth` are replaced with
+ *   {@link REDACTED}.
+ *
+ * Failure semantics (fail-closed): if redaction throws for any reason (e.g. a
+ * hostile getter, a proxy that throws on property access, or a stack
+ * overflow), the entire value is replaced with {@link REDACTED} rather than
+ * returning raw data. Callers can therefore rely on the result never
+ * containing unredacted sensitive values.
+ *
+ * @param value - Arbitrary value (object, array, primitive) to scrub.
+ * @param options - Optional extra patterns and depth limit.
+ * @returns A scrubbed copy of `value`, or {@link REDACTED} if redaction fails.
+ */
+export function redactSensitive(value: unknown, options: RedactOptions = {}): unknown {
+  const extraFields = new Set(
+    (options.extraFields ?? []).map((field) => field.toLowerCase()),
+  );
+  const extraHeaders = new Set(
+    (options.extraHeaders ?? []).map((header) => header.toLowerCase()),
+  );
+  const maxDepth = options.maxDepth ?? 10;
+
+  const seen = new WeakSet<object>();
+
+  const isSensitiveKey = (key: string): boolean => {
+    const lower = key.toLowerCase();
+    return (
+      SENSITIVE_HEADER_SET.has(lower) ||
+      SENSITIVE_FIELD_SET.has(lower) ||
+      extraFields.has(lower) ||
+      extraHeaders.has(lower)
+    );
+  };
+
+  const walk = (current: unknown, depth: number): unknown => {
+    if (current === null || typeof current !== 'object') {
+      return current;
+    }
+
+    if (depth > maxDepth) {
+      return REDACTED;
+    }
+
+    if (seen.has(current)) {
+      return REDACTED;
+    }
+    seen.add(current);
+
+    if (Array.isArray(current)) {
+      return current.map((item) => walk(item, depth + 1));
+    }
+
+    const result: Record<string, unknown> = {};
+    for (const key of Object.keys(current as Record<string, unknown>)) {
+      if (isSensitiveKey(key)) {
+        result[key] = REDACTED;
+        continue;
+      }
+      result[key] = walk((current as Record<string, unknown>)[key], depth + 1);
+    }
+    return result;
+  };
+
+  try {
+    return walk(value, 0);
+  } catch {
+    // Fail closed: never return raw data if redaction itself fails.
+    return REDACTED;
+  }
+}
+
 export const logger = pino({
   level: process.env.LOG_LEVEL || (isProduction ? 'info' : 'debug'),
   // In production, avoid leaking internal details (stack traces, raw values)
@@ -153,8 +302,18 @@ export const httpLogger = pinoHttp({
     censor: REDACTED,
   },
   serializers: {
-    req(req: { method?: string; url?: string; headers?: Record<string, unknown> }) {
-      return { method: req.method, url: req.url, headers: req.headers };
+    req(req: {
+      method?: string;
+      url?: string;
+      headers?: Record<string, unknown>;
+      body?: unknown;
+    }) {
+      return {
+        method: req.method,
+        url: req.url,
+        headers: redactSensitive(req.headers ?? {}),
+        ...(req.body !== undefined ? { body: redactSensitive(req.body) } : {}),
+      };
     },
   },
 });
