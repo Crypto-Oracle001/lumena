@@ -48,12 +48,17 @@ import {
   hashApiKey,
   type TenantStore,
 } from "./middleware/auth.js";
+import { createSep10Router, type Sep10Config } from "./auth/sep10.js";
 import {
-  createSep10Router,
-  createRedisChallengeStore,
-  type Sep10Config,
-  type Sep10ChallengeStore,
-} from "./auth/sep10.js";
+  createJwtKeySet,
+  verifyJwtWithKeySet,
+  type JwtKeySet,
+  type JwtKeySetOptions,
+} from "./auth/jwt-keys.js";
+import {
+  createCsrfMiddleware,
+  type CsrfOriginOptions,
+} from "./middleware/csrf.js";
 import type { SequenceAllocator } from "./fee-sponsor/sequence-allocator.js";
 import {
   CosignRequestSchema,
@@ -69,7 +74,7 @@ import {
 } from "./validation.js";
 import swaggerUi from "swagger-ui-express";
 import { openApiSpec } from "./openapi.js";
-import { ValidationError, PolicyError, errorHandler, wrapHandler } from "./errors.js";
+import { ValidationError, PolicyError, AuthorizationError, errorHandler, wrapHandler } from "./errors.js";
 import { logger, httpLogger } from "./logger.js";
 import {
   register,
@@ -287,6 +292,22 @@ export interface ServerOpts {
    * a replay.
    */
   sep10?: Sep10Config;
+  /**
+   * #632 — per-wallet authorization. When enabled, wallet-scoped routes verify
+   * that the authenticated principal (tenant or RBAC user) is authorized for
+   * the target wallet address before performing any work.
+   *
+   * Authorization is granted when any of the following hold:
+   * - the principal has an admin-level role (`admin`) or the `wallets:admin`
+   *   permission;
+   * - the principal's tenant record lists the wallet in `allowedWallets`;
+   * - the principal's tenant id equals the wallet address (self-owned wallet).
+   *
+   * When no principal is present (e.g. legacy single API key mode with no
+   * tenant store and no RBAC), checks are skipped for backwards compatibility.
+   * Defaults to `true`.
+   */
+  walletAuthorization?: boolean;
   /**
    * #519 — multi-network registry. When provided, each tenant/API key resolves
    * to its own Horizon/RPC/passphrase/sponsor configuration so a single
@@ -830,7 +851,76 @@ return 1
     resolveNetworkPassphrase: (req: Request) =>
       resolveNetworkForRequest(req).config.networkPassphrase,
   });
-  const rbac = createRbacMiddleware(opts.rbac);
+  const rbac = createRbacMiddleware({
+    ...opts.rbac,
+    jwtKeySet: jwtKeySetInstance,
+    maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+    clockSkewSeconds: opts.jwtClockSkewSeconds,
+  });
+
+  // #634/#635 — JWT key set with `kid` rotation plus lifetime/skew bounds.
+  // Shared by the RBAC middleware and the audit WebSocket upgrade path so both
+  // enforce the same key and claim constraints.
+  const jwtKeySet: JwtKeySet = createJwtKeySet({
+    ...(opts.jwtKeySet instanceof Object && "verify" in opts.jwtKeySet
+      ? {}
+      : (opts.jwtKeySet as JwtKeySetOptions | undefined)),
+    secret: process.env.JWT_SECRET,
+    maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+    clockSkewSeconds: opts.jwtClockSkewSeconds,
+  });
+  const jwtKeySetInstance =
+    opts.jwtKeySet instanceof Object && "verify" in opts.jwtKeySet
+      ? (opts.jwtKeySet as JwtKeySet)
+      : jwtKeySet;
+
+  // #636 — CSRF + Origin checks for cookie-authenticated sessions. Only
+  // requests that actually carry the session cookie are subject to the check,
+  // so API-key and bearer-token clients are unaffected.
+  const csrfMiddleware = createCsrfMiddleware({
+    ...opts.csrf,
+    allowedOrigins: opts.csrf?.allowedOrigins ?? currentCorsOrigins,
+  });
+  app.use(csrfMiddleware);
+
+  // #632 — per-wallet authorization. Verifies the authenticated principal is
+  // allowed to act on the target wallet address. Returns 403 on failure.
+  const walletAuthorizationEnabled = opts.walletAuthorization ?? true;
+
+  const isAuthorizedForWallet = (req: Request, walletAddress: string): boolean => {
+    if (!walletAuthorizationEnabled) return true;
+
+    const tenant = req.tenant as
+      | { id?: string; allowedWallets?: string[]; role?: string }
+      | undefined;
+    const user = (req as Request & { user?: { id?: string; role?: string; wallets?: string[] } })
+      .user;
+
+    // No authenticated principal (legacy API key mode) — skip the check.
+    if (!tenant && !user) return true;
+
+    const role = user?.role ?? tenant?.role;
+    if (role === "admin") return true;
+
+    const allowedWallets = [
+      ...(tenant?.allowedWallets ?? []),
+      ...(user?.wallets ?? []),
+    ];
+    if (allowedWallets.includes(walletAddress)) return true;
+
+    if (tenant?.id && tenant.id === walletAddress) return true;
+    if (user?.id && user.id === walletAddress) return true;
+
+    return false;
+  };
+
+  const requireWalletAuthorization = (walletAddress: string, req: Request): void => {
+    if (!isAuthorizedForWallet(req, walletAddress)) {
+      throw new AuthorizationError(
+        `Principal is not authorized to access wallet ${walletAddress}`,
+      );
+    }
+  };
 
   app.use("/docs", swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
@@ -920,3 +1010,1420 @@ return 1
         readinessCheck: opts.readinessCheck,
         minSponsorBalance: opts.minSponsorBalance,
       });
+      res.status(report.healthy ? 200 : 503).json(report);
+    }),
+  );
+
+  app.get(
+    "/metrics",
+    wrapHandler(async (_req: Request, res: Response) => {
+      res.setHeader("Content-Type", register.contentType);
+      res.send(await register.metrics());
+    }),
+  );
+
+  // #507 — record request metrics using the normalised route pattern so raw
+  // wallet addresses never leak into label values.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const routeLabel = resolveRouteLabel(req);
+    res.on("finish", () => {
+      logger.debug(
+        { route: routeLabel, status: res.statusCode, method: req.method },
+        "request completed",
+      );
+    });
+    next();
+  });
+
+  // #505 — streaming audit log export (JSONL/CSV) with a signed manifest.
+  app.get(
+    "/audit/export",
+    rbac.requirePermission("audit:read"),
+    wrapHandler(
+      createAuditExportHandler({
+        auditLog,
+        signer: opts.cosignerSigner,
+      }),
+    ),
+  );
+
+  app.get(
+    "/sponsor/status",
+    wrapHandler(async (_req: Request, res: Response) => {
+      const status = await sponsorMonitorService.checkBalance();
+      res.json(status);
+    }),
+  );
+
+  // #585 — Per-wallet sponsored reserve accounting
+  app.get(
+    "/sponsor/reserves",
+    rbac.requirePermission("wallets:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      const walletParam = req.query.wallet;
+      let addresses: string[];
+      if (walletParam !== undefined) {
+        addresses = (Array.isArray(walletParam) ? walletParam : [walletParam]).map(String);
+      } else if (opts.walletRegistry) {
+        addresses = await opts.walletRegistry.list();
+      } else {
+        addresses = [];
+      }
+
+      const invalid = addresses.find((address) => !StrKey.isValidEd25519PublicKey(address));
+      if (invalid !== undefined) {
+        throw new ValidationError(`wallet must be a valid Stellar public key: ${invalid}`);
+      }
+
+      for (const address of addresses) {
+        requireWalletAuthorization(address, req);
+      }
+
+      res.json(await sponsorReserveService.getReport(addresses));
+    }),
+  );
+
+  // #661 — Sponsor reserve exposure report by wallet. Aggregates the reserves
+  // locked by each wallet's sponsored subentries so operators can see how much
+  // of the sponsor's balance is committed per wallet.
+  app.get(
+    "/sponsor/reserves/exposure",
+    rbac.requirePermission("wallets:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      const parsed = SponsorReserveExposureQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      const { wallets } = parsed.data;
+      let addresses: string[];
+      if (wallets !== undefined) {
+        addresses = wallets;
+      } else if (opts.walletRegistry) {
+        addresses = await opts.walletRegistry.list();
+      } else {
+        addresses = [];
+      }
+
+      const invalid = addresses.find((address) => !StrKey.isValidEd25519PublicKey(address));
+      if (invalid !== undefined) {
+        throw new ValidationError(`wallet must be a valid Stellar public key: ${invalid}`);
+      }
+
+      for (const address of addresses) {
+        requireWalletAuthorization(address, req);
+      }
+
+      try {
+        res.json(await sponsorReserveService.getExposureReport(addresses));
+      } catch (error) {
+        if (error instanceof ValidationError) {
+          throw error;
+        }
+        logger.error({ error }, "Failed to build sponsor reserve exposure report");
+        res.status(502).json({ error: "Failed to fetch sponsor reserve exposure from upstream" });
+      }
+    }),
+  );
+
+  app.post(
+    "/cosign",
+    rateLimiter,
+    antiReplay,
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const timer = policyEvaluationDurationSeconds.startTimer();
+      try {
+        const parsed = CosignRequestSchema.safeParse(req.body);
+        if (!parsed.success) {
+          cosignRequestsTotal.inc({ status: "rejected" });
+          throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+        }
+        requireWalletAuthorization(parsed.data.walletAddress, req);
+
+        // #519 — resolve the tenant's network so the passphrase used to parse
+        // and hash the transaction matches the network it was built for.
+        const { config: requestNetwork } = resolveNetworkForRequest(req);
+        const result = await cosignerService.cosign(parsed.data);
+        const transactionHash = getTransactionHash(parsed.data.xdr, requestNetwork.networkPassphrase);
+        await auditLog.append({
+          txHash: transactionHash,
+          walletAddress: parsed.data.walletAddress,
+          decision: result.approved ? "approved" : "rejected",
+          rulesEvaluated: result.rulesEvaluated ?? [],
+        });
+
+        if (!result.approved) {
+          cosignRequestsTotal.inc({ status: "rejected" });
+          const transaction = TransactionBuilder.fromXDR(parsed.data.xdr, requestNetwork.networkPassphrase);
+          const txHash = transaction.hash().toString("hex");
+          broadcastAuditEvent({
+            timestamp: new Date().toISOString(),
+            decision: "rejected",
+            wallet: parsed.data.walletAddress,
+            txHash,
+            reason: result.reason ?? "Transaction denied by policy",
+          });
+          broadcastWalletEvent(parsed.data.walletAddress, "policy_violated", {
+            txHash,
+            reason: result.reason ?? "Transaction denied by policy",
+          });
+          throw new PolicyError(result.reason ?? "Transaction denied by policy");
+        }
+
+        cosignRequestsTotal.inc({ status: "approved" });
+        const transaction = TransactionBuilder.fromXDR(parsed.data.xdr, requestNetwork.networkPassphrase);
+        const txHash = transaction.hash().toString("hex");
+        broadcastAuditEvent({
+          timestamp: new Date().toISOString(),
+          decision: "approved",
+          wallet: parsed.data.walletAddress,
+          txHash,
+        });
+        broadcastWalletEvent(parsed.data.walletAddress, "cosigned", {
+          txHash,
+        });
+        res.json({ signedXdr: result.signedXdr });
+      } catch (err) {
+        if (!(err instanceof ValidationError) && !(err instanceof PolicyError)) {
+          cosignRequestsTotal.inc({ status: "rejected" });
+        }
+        throw err;
+      } finally {
+        timer();
+      }
+    }),
+  );
+
+  // #243 — batch co-signing with atomic policy evaluation.
+  app.post(
+    "/cosign/batch",
+    rateLimiter,
+    antiReplay,
+    wrapHandler(async (req: Request, res: Response) => {
+      const parsed = CosignBatchRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+      for (const transaction of parsed.data.transactions) {
+        requireWalletAuthorization(transaction.walletAddress, req);
+      }
+
+      const { config: requestNetwork } = resolveNetworkForRequest(req);
+      const results = await cosignerService.cosignBatch(parsed.data.transactions);
+      await Promise.all(
+        parsed.data.transactions.map((transaction, index) =>
+          auditLog.append({
+            txHash: getTransactionHash(transaction.xdr, requestNetwork.networkPassphrase),
+            walletAddress: transaction.walletAddress,
+            decision: results[index]?.approved ? "approved" : "rejected",
+            rulesEvaluated: results[index]?.rulesEvaluated ?? [],
+          }),
+        ),
+      );
+
+      const allApproved = results.every((r) => r.approved);
+      if (allApproved) {
+        cosignRequestsTotal.inc({ status: "approved" }, results.length);
+      } else {
+        const approvedCount = results.filter((r) => r.approved).length;
+        if (approvedCount > 0) {
+          cosignRequestsTotal.inc({ status: "approved" }, approvedCount);
+        }
+        cosignRequestsTotal.inc({ status: "rejected" }, results.length - approvedCount);
+      }
+
+      const responseResults = results.map(({ rulesEvaluated: _rulesEvaluated, ...result }) => result);
+      res.status(allApproved ? 200 : 207).json({ results: responseResults });
+    }),
+  );
+
+  // #587 — co-sign Soroban authorization entries with contract allowlist checks.
+  app.post(
+    "/cosign/auth-entry",
+    rateLimiter,
+    antiReplay,
+    wrapHandler(async (req: Request, res: Response) => {
+      const parsed = CosignAuthEntryRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+      if (parsed.data.walletAddress) {
+        requireWalletAuthorization(parsed.data.walletAddress, req);
+      }
+
+      const result = await cosignerService.cosignAuthEntry(parsed.data);
+      if (!result.approved) {
+        throw new PolicyError(result.reason ?? "Authorization entry denied by policy");
+      }
+
+      res.json({ signedEntryXdr: result.signedEntryXdr });
+    }),
+  );
+
+  app.post(
+    "/fee-bump",
+    rateLimiter,
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      feeBumpRequestsTotal.inc();
+      const parsed = FeeBumpRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      const feeBumpXdr = await feeSponsorService.wrapFeeBump(parsed.data.xdr);
+      res.json({ feeBumpXdr });
+    }),
+  );
+
+  app.post(
+    "/fee-bump/submit",
+    rateLimiter,
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      feeBumpRequestsTotal.inc();
+      const parsed = FeeBumpRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      const { config: requestNetwork } = resolveNetworkForRequest(req);
+      const result = await feeSponsorService.submit(parsed.data.xdr);
+      const submittedTransaction = TransactionBuilder.fromXDR(
+        parsed.data.xdr,
+        requestNetwork.networkPassphrase,
+      );
+      if (submittedTransaction instanceof Transaction) {
+        broadcastWalletEvent(submittedTransaction.source, "submitted", { hash: result.hash });
+      }
+      res.json(result);
+    }),
+  );
+
+  app.get("/policy/:walletId", (req: Request, res: Response) => {
+    const walletId = req.params.walletId as string;
+    requireWalletAuthorization(walletId, req);
+    const policy = policyEngine.getPolicy(walletId);
+    if (!policy) {
+      throw new PolicyError("No policy found", 404);
+    }
+    res.setHeader("ETag", `"${policy.version}"`);
+    res.json(policy);
+  });
+
+  // #499 — dry-run policy evaluation. Evaluates the supplied XDR against the
+  // stored policy and returns the decision without cosigning or recording
+  // velocity, so integrators can ask "would this pass?" safely.
+  app.post(
+    "/policy/:walletId/evaluate",
+    rbac.requirePermission("policy:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      const walletId = req.params.walletId as string;
+      requireWalletAuthorization(walletId, req);
+      const policy = policyEngine.getPolicy(walletId);
+      if (!policy) {
+        throw new PolicyError("No policy found", 404);
+      }
+
+      const body: unknown = req.body;
+      const xdrValue =
+        typeof body === "object" && body !== null && "xdr" in body
+          ? (body as { xdr?: unknown }).xdr
+          : undefined;
+      if (typeof xdrValue !== "string" || xdrValue.trim() === "") {
+        throw new ValidationError("xdr must be a non-empty string");
+      }
+
+      let transaction: Transaction;
+      try {
+        const parsed = TransactionBuilder.fromXDR(xdrValue, client.networkPassphrase);
+        if (!(parsed instanceof Transaction)) {
+          throw new Error("not a Transaction");
+        }
+        transaction = parsed;
+      } catch {
+        throw new ValidationError("xdr must be a valid Stellar transaction envelope");
+      }
+
+      const evaluation = policyEngine.evaluateDryRun(policy, transaction);
+      res.json({
+        approved: evaluation.approved,
+        reason: evaluation.reason,
+        results: evaluation.results,
+      });
+    }),
+  );
+
+  // #500 — immutable policy version history and rollback.
+  app.get(
+    "/policy/:id/versions",
+    rbac.requirePermission("policy:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      const id = req.params.id as string;
+      const versions = await policyEngine.listPolicyVersions(id);
+      if (versions === undefined) {
+        throw new PolicyError("No policy found", 404);
+      }
+      res.json({ versions });
+    }),
+  );
+
+  app.post(
+    "/policy/:id/rollback",
+    rbac.requirePermission("policy:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const id = req.params.id as string;
+      const body: unknown = req.body;
+      const versionValue =
+        typeof body === "object" && body !== null && "version" in body
+          ? (body as { version?: unknown }).version
+          : undefined;
+      if (typeof versionValue !== "number" || !Number.isInteger(versionValue) || versionValue < 1) {
+        throw new ValidationError("version must be a positive integer");
+      }
+
+      const actor = req.tenant?.id ?? req.tenant?.name ?? "api";
+      const policy = await policyEngine.rollbackPolicy(id, versionValue, actor);
+      if (!policy) {
+        throw new PolicyError("No policy found", 404);
+      }
+
+      res.setHeader("ETag", `"${policy.version}"`);
+      res.json(policy);
+    }),
+  );
+
+  // #501 — named policy templates and JSON import/export.
+  app.get(
+    "/policy/templates",
+    rbac.requirePermission("policy:read"),
+    wrapHandler(async (_req: Request, res: Response) => {
+      res.json({ templates: policyEngine.listTemplates() });
+    }),
+  );
+
+  app.post(
+    "/policy/templates/:name/apply",
+    rbac.requirePermission("policy:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const name = req.params.name as string;
+      const body: unknown = req.body;
+      const walletId =
+        typeof body === "object" && body !== null && "walletId" in body
+          ? (body as { walletId?: unknown }).walletId
+          : undefined;
+      if (typeof walletId !== "string" || walletId.trim() === "") {
+        throw new ValidationError("walletId must be a non-empty string");
+      }
+
+      const policy = await policyEngine.createPolicyFromTemplate(name, walletId);
+      if (!policy) {
+        throw new PolicyError("Unknown policy template", 404);
+      }
+
+      res.status(201).json(policy);
+    }),
+  );
+
+  app.get(
+    "/policy/:walletId/export",
+    rbac.requirePermission("policy:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      const walletId = req.params.walletId as string;
+      requireWalletAuthorization(walletId, req);
+      const policy = policyEngine.getPolicy(walletId);
+      if (!policy) {
+        throw new PolicyError("No policy found", 404);
+      }
+      res.json(policy);
+    }),
+  );
+
+  app.post(
+    "/policy/import",
+    rbac.requirePermission("policy:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const policy = await policyEngine.importPolicy(req.body);
+      if (!policy) {
+        throw new ValidationError("Invalid policy document");
+      }
+      res.status(201).json(policy);
+    }),
+  );
+
+  app.post(
+    "/policy",
+    rbac.requirePermission("policy:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const parsed = PolicyRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      if (policyEngine.getPolicy(parsed.data.walletId)) {
+        throw new PolicyError("A policy already exists for this wallet", 409);
+      }
+
+      const policy = {
+        id: crypto.randomUUID(),
+        walletId: parsed.data.walletId,
+        rules: parsed.data.rules,
+        createdAt: new Date(),
+        version: 1,
+      };
+
+      policyEngine.addPolicy(policy);
+      res.status(201).json(policy);
+    }),
+  );
+
+  app.put(
+    "/policy/:walletId",
+    rbac.requirePermission("policy:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const parsed = PolicyRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      const walletId = req.params.walletId as string;
+      requireWalletAuthorization(walletId, req);
+      if (parsed.data.walletId !== walletId) {
+        throw new ValidationError("walletId in the request body must match the URL");
+      }
+
+      const existingPolicy = policyEngine.getPolicy(walletId);
+      if (!existingPolicy) {
+        throw new PolicyError("No policy found", 404);
+      }
+
+      // #366 — optimistic concurrency control via If-Match / ETag.
+      const ifMatch = req.headers["if-match"];
+      const ifMatchValue = Array.isArray(ifMatch) ? ifMatch[0] : ifMatch;
+      if (ifMatchValue === undefined || ifMatchValue.trim() === "") {
+        throw new PolicyError(
+          "If-Match header is required to update a policy",
+          412,
+        );
+      }
+
+      const normalized = ifMatchValue.trim().replace(/^W\//, "").replace(/^"(.*)"$/, "$1");
+      const expectedVersion = Number(normalized);
+      if (!Number.isInteger(expectedVersion) || expectedVersion !== existingPolicy.version) {
+        throw new PolicyError(
+          `Policy version mismatch: expected version ${existingPolicy.version}`,
+          412,
+        );
+      }
+
+      const policy = {
+        ...existingPolicy,
+        rules: parsed.data.rules,
+        version: existingPolicy.version + 1,
+      };
+
+      policyEngine.addPolicy(policy);
+      res.setHeader("ETag", `"${policy.version}"`);
+      res.json(policy);
+    }),
+  );
+
+  app.delete("/policy/:walletId", rbac.requirePermission("policy:write"), (req: Request, res: Response) => {
+    const walletId = req.params.walletId as string;
+    requireWalletAuthorization(walletId, req);
+    if (!policyEngine.getPolicy(walletId)) {
+      throw new PolicyError("No policy found", 404);
+    }
+
+    policyEngine.removePolicy(walletId);
+    res.status(204).send();
+  });
+
+  app.post(
+    "/wallet/create",
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const body: unknown = req.body;
+      const ownerPublicKey =
+        typeof body === "object" && body !== null && "ownerPublicKey" in body
+          ? body.ownerPublicKey
+          : undefined;
+
+      if (ownerPublicKey !== undefined) {
+        if (
+          typeof ownerPublicKey !== "string" ||
+          !StrKey.isValidEd25519PublicKey(ownerPublicKey)
+        ) {
+          throw new ValidationError("ownerPublicKey must be a valid Stellar public key");
+        }
+
+        const { config: requestNetwork, client: requestClient } = resolveNetworkForRequest(req);
+        const sponsor = Keypair.fromPublicKey(
+          requestNetwork.sponsorPublicKey ?? opts.feePayerSigner.publicKey(),
+        );
+        const sponsorAccount = await requestClient.horizon.loadAccount(sponsor.publicKey());
+        const createTx = new TransactionBuilder(sponsorAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: requestNetwork.networkPassphrase,
+        })
+          .addOperation(
+            Operation.createAccount({
+              destination: ownerPublicKey,
+              startingBalance: "10",
+            }),
+          )
+          .setTimeout(180)
+          .build();
+        const signature = await opts.feePayerSigner.sign(createTx.hash());
+        createTx.signatures.push(
+          new xdr.DecoratedSignature({
+            hint: sponsor.rawPublicKey().slice(-4),
+            signature: Buffer.from(signature),
+          }),
+        );
+        await requestClient.horizon.submitTransaction(createTx);
+
+        if (opts.walletRegistry) {
+          await opts.walletRegistry.register(ownerPublicKey);
+        }
+
+        void webhookDispatcher
+          .dispatch("wallet.created", {
+            address: ownerPublicKey,
+            publicKey: ownerPublicKey,
+          })
+          .catch((error: unknown) => {
+            logger.error({ error }, "Failed to dispatch wallet.created webhook");
+          });
+        res.json({ address: ownerPublicKey, publicKey: ownerPublicKey });
+        return;
+      }
+
+      const { Wallet } = await import("@lumen/core");
+
+      const { config: requestNetwork, client: requestClient } = resolveNetworkForRequest(req);
+      const sponsorKeypair = Keypair.fromPublicKey(opts.cosignerSigner.publicKey());
+      const wallet = new Wallet({
+        client: requestClient,
+        sponsorKeypair,
+        serverPublicKey: opts.cosignerSigner.publicKey(),
+      });
+
+      const result = await wallet.create();
+
+      // Register the new wallet address if a registry is configured
+      if (opts.walletRegistry) {
+        await opts.walletRegistry.register(result.address);
+      }
+
+      void webhookDispatcher
+        .dispatch("wallet.created", {
+          address: result.address,
+          publicKey: result.publicKey,
+        })
+        .catch((error: unknown) => {
+          logger.error({ error }, "Failed to dispatch wallet.created webhook");
+        });
+      res.json({ address: result.address, publicKey: result.publicKey });
+    }),
+  );
+
+  // #169 — GET /wallets: list all registered wallets
+  // #515 — optional `tag` filter narrows the result set by wallet tag.
+  app.get(
+    "/wallets",
+    rbac.requirePermission("wallets:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      if (!opts.walletRegistry) {
+        res.json({ wallets: [], total: 0 });
+        return;
+      }
+
+      const tagParam = req.query.tag;
+      if (tagParam !== undefined && typeof tagParam !== "string") {
+        throw new ValidationError("tag must be a single string");
+      }
+
+      const allWallets = await opts.walletRegistry.listWallets(
+        tagParam !== undefined ? { tag: tagParam } : undefined,
+      );
+
+      const limitParam = req.query.limit;
+      const offsetParam = req.query.offset;
+
+      const limit = limitParam === undefined ? 50 : Math.max(1, Math.min(200, Number(limitParam)));
+      const offset = offsetParam === undefined ? 0 : Math.max(0, Number(offsetParam));
+
+      const paginated = allWallets.slice(offset, offset + limit);
+
+      res.json({ wallets: paginated, total: allWallets.length });
+    }),
+  );
+
+  // #515 — PATCH /wallets/:address: update label, tags, and size-limited metadata.
+  app.patch(
+    "/wallets/:address",
+    rbac.requirePermission("wallets:update"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const address = req.params.address as string;
+      if (!StrKey.isValidEd25519PublicKey(address)) {
+        throw new ValidationError("address must be a valid Stellar public key");
+      }
+      requireWalletAuthorization(address, req);
+
+      const parsed = WalletPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      if (!opts.walletRegistry) {
+        res.status(404).json({ error: "Wallet not found" });
+        return;
+      }
+
+      const updated = await opts.walletRegistry.updateWalletMetadata(address, parsed.data);
+      if (!updated) {
+        res.status(404).json({ error: "Wallet not found" });
+        return;
+      }
+
+      res.json(updated);
+    }),
+  );
+
+  // #586 — Wallet closure: remove the wallet's sponsored subentries (returning
+  // their reserves to the sponsor) and merge the account into a destination.
+  // The co-signer signs only after policy approval; the owner adds the final
+  // signature and submits.
+  app.post(
+    "/wallets/:address/close",
+    rbac.requirePermission("wallets:update"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const address = req.params.address as string;
+      if (!StrKey.isValidEd25519PublicKey(address)) {
+        throw new ValidationError("address must be a valid Stellar public key");
+      }
+      requireWalletAuthorization(address, req);
+
+      const parsed = WalletCloseSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+      const { destination } = parsed.data;
+      if (destination === address) {
+        throw new ValidationError("destination must differ from the wallet address");
+      }
+
+      const isNotFound = (error: unknown): boolean =>
+        (error as { response?: { status?: number } } | null)?.response?.status === 404;
+
+      const { config: requestNetwork, client: requestClient } = resolveNetworkForRequest(req);
+
+      try {
+        await requestClient.horizon.loadAccount(destination);
+      } catch (error) {
+        if (isNotFound(error)) {
+          throw new ValidationError("destination account does not exist");
+        }
+        throw error;
+      }
+
+      let account: Awaited<ReturnType<typeof requestClient.horizon.loadAccount>>;
+      try {
+        account = await requestClient.horizon.loadAccount(address);
+      } catch (error) {
+        if (isNotFound(error)) {
+          res.status(404).json({ error: "Wallet not found" });
+          return;
+        }
+        throw error;
+      }
+
+      const balances = (account.balances ?? []) as Array<{
+        asset_type: string;
+        asset_code?: string;
+        asset_issuer?: string;
+        balance: string;
+      }>;
+      const trustlines = balances.filter((b) => b.asset_type !== "native");
+      const funded = trustlines.find(
+        (b) => b.asset_type === "liquidity_pool_shares" || Number(b.balance) !== 0,
+      );
+      if (funded !== undefined) {
+        throw new ValidationError(
+          "All non-native balances must be zero before the wallet can be closed",
+        );
+      }
+
+      const reserves = await sponsorReserveService.getWalletReserves(address);
+
+      const builder = new TransactionBuilder(account, {
+        fee: BASE_FEE,
+        networkPassphrase: requestNetwork.networkPassphrase,
+      });
+      for (const name of Object.keys(account.data_attr ?? {})) {
+        builder.addOperation(Operation.manageData({ name, value: null }));
+      }
+      for (const trustline of trustlines) {
+        builder.addOperation(
+          Operation.changeTrust({
+            asset: new Asset(trustline.asset_code as string, trustline.asset_issuer),
+            limit: "0",
+          }),
+        );
+      }
+      const signers = (account.signers ?? []) as Array<{ key: string; type: string }>;
+      for (const signer of signers) {
+        if (signer.key === address) continue;
+        if (signer.type === "ed25519_public_key") {
+          builder.addOperation(
+            Operation.setOptions({ signer: { ed25519PublicKey: signer.key, weight: 0 } }),
+          );
+        } else if (signer.type === "sha256_hash") {
+          builder.addOperation(
+            Operation.setOptions({
+              signer: { sha256Hash: StrKey.decodeSha256Hash(signer.key), weight: 0 },
+            }),
+          );
+        } else if (signer.type === "preauth_tx") {
+          builder.addOperation(
+            Operation.setOptions({
+              signer: { preAuthTx: StrKey.decodePreAuthTx(signer.key), weight: 0 },
+            }),
+          );
+        }
+      }
+      builder.addOperation(Operation.accountMerge({ destination }));
+      const closeTx = builder.setTimeout(180).build();
+      const txHash = closeTx.hash().toString("hex");
+
+      const result = policyEngine.evaluateWithAudit({
+        walletAddress: address,
+        transaction: closeTx,
+      });
+      await auditLog.append({
+        txHash,
+        walletAddress: address,
+        decision: result.approved ? "approved" : "rejected",
+        rulesEvaluated: [...(result.rulesEvaluated ?? []), "wallet:close"],
+      });
+      if (!result.approved) {
+        broadcastAuditEvent({
+          timestamp: new Date().toISOString(),
+          decision: "rejected",
+          wallet: address,
+          txHash,
+          reason: result.reason ?? "Wallet closure denied by policy",
+        });
+        throw new PolicyError(result.reason ?? "Wallet closure denied by policy");
+      }
+
+      const cosignerPublicKey = opts.cosignerSigner.publicKey();
+      if (signers.some((s) => s.key === cosignerPublicKey)) {
+        const signature = await opts.cosignerSigner.sign(closeTx.hash());
+        closeTx.signatures.push(
+          new xdr.DecoratedSignature({
+            hint: Keypair.fromPublicKey(cosignerPublicKey).rawPublicKey().slice(-4),
+            signature: Buffer.from(signature),
+          }),
+        );
+      }
+
+      broadcastAuditEvent({
+        timestamp: new Date().toISOString(),
+        decision: "approved",
+        wallet: address,
+        txHash,
+      });
+      res.json({
+        address,
+        destination,
+        txHash,
+        xdr: closeTx.toXDR(),
+        reclaimedReserves: reserves.reserves,
+        reclaimedXlm: reserves.lockedXlm,
+      });
+    }),
+  );
+
+  // #170 — GET /policy: list all configured policies
+  app.get(
+    "/policy",
+    wrapHandler(async (_req: Request, res: Response) => {
+      const policies = policyEngine.listPolicies();
+      res.json({ policies, count: policies.length });
+    }),
+  );
+
+  app.get(
+    "/wallet/:address/transactions",
+    wrapHandler(async (req: Request, res: Response) => {
+      const address = req.params.address as string;
+      if (!StrKey.isValidEd25519PublicKey(address)) {
+        throw new ValidationError("address must be a valid Stellar public key");
+      }
+      requireWalletAuthorization(address, req);
+
+      const limitParam = req.query.limit;
+      const limit = limitParam === undefined ? 20 : Number(limitParam);
+      if (
+        (limitParam !== undefined && typeof limitParam !== "string") ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > 200
+      ) {
+        throw new ValidationError("limit must be an integer between 1 and 200");
+      }
+
+      const cursorParam = req.query.cursor;
+      if (cursorParam !== undefined && typeof cursorParam !== "string") {
+        throw new ValidationError("cursor must be a string");
+      }
+
+      const { client: requestClient } = resolveNetworkForRequest(req);
+      let transactions = requestClient.horizon
+        .transactions()
+        .forAccount(address)
+        .order("desc")
+        .limit(limit);
+      if (cursorParam) {
+        transactions = transactions.cursor(cursorParam);
+      }
+      const page = await transactions.call();
+      const records = page.records;
+      res.json({
+        address,
+        transactions: records,
+        nextCursor: records.at(-1)?.paging_token ?? null,
+      });
+    }),
+  );
+
+  app.get(
+    "/wallet/:address/balance",
+    wrapHandler(async (req: Request, res: Response) => {
+      const address = req.params.address as string;
+      if (!StrKey.isValidEd25519PublicKey(address)) {
+        throw new ValidationError("address must be a valid Stellar public key");
+      }
+      requireWalletAuthorization(address, req);
+
+      const { client: requestClient } = resolveNetworkForRequest(req);
+      const account = await requestClient.horizon.loadAccount(address);
+      res.json({ address, balances: account.balances });
+    }),
+  );
+
+  app.post(
+    "/webhooks",
+    rbac.requirePermission("webhooks:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const parsed = WebhookRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+      const { id: bodyId, url, secret, events, enabled } = parsed.data;
+      const id = bodyId ?? crypto.randomUUID();
+      webhookDispatcher.register({ id, url, secret, events, enabled: enabled ?? true });
+      res.status(201).json({ id, url, events, enabled: enabled ?? true });
+    }),
+  );
+
+  app.get("/webhooks", (_req: Request, res: Response) => {
+    res.json(webhookDispatcher.list().map(({ secret: _secret, ...rest }) => rest));
+  });
+
+  app.delete("/webhooks/:id", rbac.requirePermission("webhooks:write"), (req: Request, res: Response) => {
+    const deleted = webhookDispatcher.unregister(req.params.id as string);
+    if (!deleted) {
+      res.status(404).json({ error: "Webhook not found" });
+      return;
+    }
+    res.status(204).send();
+  });
+
+  app.patch(
+    "/webhooks/:id",
+    rbac.requirePermission("webhooks:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const id = req.params.id as string;
+
+      const parsed = WebhookPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      const updated = webhookDispatcher.update(id, parsed.data);
+      if (!updated) {
+        res.status(404).json({ error: "Webhook not found" });
+        return;
+      }
+
+      const { secret: _secret, ...safeConfig } = updated;
+      res.json(safeConfig);
+    }),
+  );
+
+  app.post(
+    "/webhooks/:id/test",
+    rbac.requirePermission("webhooks:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const id = req.params.id as string;
+
+      if (!webhookDispatcher.get(id)) {
+        res.status(404).json({ error: "Webhook not found" });
+        return;
+      }
+
+      const result = await webhookDispatcher.sendTest(id);
+      res.json({
+        success: result.success,
+        statusCode: result.statusCode ?? null,
+        attempts: result.attempts,
+        responseTimeMs: result.responseTimeMs,
+      });
+    }),
+  );
+
+  app.get(
+    "/webhooks/deliveries",
+    wrapHandler(async (req: Request, res: Response) => {
+      const fullLog = await webhookDispatcher.getDeliveryLog();
+      const limitParam = req.query.limit;
+      const offsetParam = req.query.offset;
+
+      if (limitParam === undefined && offsetParam === undefined) {
+        res.json(fullLog);
+        return;
+      }
+
+      const limit = limitParam === undefined ? 50 : Math.max(1, Math.min(200, Number(limitParam)));
+      const offset = offsetParam === undefined ? 0 : Math.max(0, Number(offsetParam));
+      const paginated = fullLog.slice(offset, offset + limit);
+
+      res.json(paginated);
+    }),
+  );
+
+  // #236 — per-webhook delivery history and manual retry of DLQ entries.
+  app.get(
+    "/webhooks/:id/deliveries",
+    wrapHandler(async (req: Request, res: Response) => {
+      const id = req.params.id as string;
+      if (!webhookDispatcher.get(id)) {
+        res.status(404).json({ error: "Webhook not found" });
+        return;
+      }
+      res.json(await webhookDispatcher.getDeliveries(id));
+    }),
+  );
+
+  app.post(
+    "/webhooks/deliveries/:id/retry",
+    rbac.requirePermission("webhooks:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const deliveryId = req.params.id as string;
+      const result = await webhookDispatcher.retryDelivery(deliveryId);
+      if (!result) {
+        res.status(404).json({ error: "Delivery not found" });
+        return;
+      }
+      res.json(result);
+    }),
+  );
+
+  // #518 — dead-letter inspection and replay for failed webhook deliveries.
+  app.get(
+    "/webhooks/dlq",
+    rbac.requirePermission("webhooks:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      const entries = await webhookDispatcher.listDeadLetters();
+
+      const limitParam = req.query.limit;
+      const offsetParam = req.query.offset;
+      const limit = limitParam === undefined ? 50 : Math.max(1, Math.min(200, Number(limitParam)));
+      const offset = offsetParam === undefined ? 0 : Math.max(0, Number(offsetParam));
+
+      res.json({
+        entries: entries.slice(offset, offset + limit),
+        total: entries.length,
+      });
+    }),
+  );
+
+  app.post(
+    "/webhooks/dlq/:id/replay",
+    rbac.requirePermission("webhooks:write"),
+    idempotency,
+    wrapHandler(async (req: Request, res: Response) => {
+      const deadLetterId = req.params.id as string;
+      const result = await webhookDispatcher.replayDeadLetter(deadLetterId);
+      if (!result) {
+        res.status(404).json({ error: "Dead-letter entry not found" });
+        return;
+      }
+
+      await auditLog.append({
+        txHash: `webhook-dlq:${deadLetterId}`,
+        walletAddress: result.webhookId ?? "webhook",
+        decision: result.success ? "approved" : "rejected",
+        rulesEvaluated: ["webhook:dlq-replay"],
+      });
+
+      res.json(result);
+    }),
+  );
+
+  // GraphQL gateway (queries + SSE subscriptions) served alongside the REST endpoints.
+  // #519 — when a network registry is configured, the gateway resolves the
+  // tenant's network per request instead of using the legacy single client.
+  const graphqlGateway = createGraphQLGateway({
+    client,
+    policyEngine,
+    resolveClient: networkRegistry
+      ? (req: Request) => resolveNetworkForRequest(req).client
+      : undefined,
+  });
+  app.use(graphqlGateway.graphqlEndpoint, graphqlGateway);
+
+  app.use(errorHandler);
+
+  const server = createHttpServer(app as unknown as RequestListener);
+
+  // #511 — slow-client protection. Bound header/request/keep-alive durations so
+  // a slowloris-style client cannot hold sockets open indefinitely.
+  const headersTimeout = resolveTimeoutMs(
+    opts.headersTimeout,
+    "LUMEN_HTTP_HEADERS_TIMEOUT_MS",
+    10_000,
+  );
+  const requestTimeout = resolveTimeoutMs(
+    opts.requestTimeout,
+    "LUMEN_HTTP_REQUEST_TIMEOUT_MS",
+    30_000,
+  );
+  const keepAliveTimeout = resolveTimeoutMs(
+    opts.keepAliveTimeout,
+    "LUMEN_HTTP_KEEP_ALIVE_TIMEOUT_MS",
+    5_000,
+  );
+  if (keepAliveTimeout >= headersTimeout) {
+    throw new Error(
+      `keepAliveTimeout (${keepAliveTimeout}ms) must be less than headersTimeout (${headersTimeout}ms)`,
+    );
+  }
+  if (requestTimeout <= headersTimeout) {
+    throw new Error(
+      `requestTimeout (${requestTimeout}ms) must be greater than headersTimeout (${headersTimeout}ms)`,
+    );
+  }
+  server.headersTimeout = headersTimeout;
+  server.requestTimeout = requestTimeout;
+  server.keepAliveTimeout = keepAliveTimeout;
+
+  // Real-time audit stream consumed by `lumen audit --follow`.
+  const auditWebSocketServer = new WebSocketServer({ noServer: true });
+  const auditClients = new Set<WebSocket>();
+  const walletWebSocketServer = createWalletWebSocketServer();
+
+  const broadcastAuditEvent = (event: AuditEvent): void => {
+    const payload = JSON.stringify(event);
+    for (const socket of auditClients) {
+      if (socket.readyState === socket.OPEN) {
+        socket.send(payload);
+      }
+    }
+  };
+
+  const broadcastWalletEvent = (
+    walletAddress: string,
+    event: string,
+    payload: Record<string, unknown> = {},
+  ): void => {
+    walletWebSocketServer.broadcast(walletAddress, event, payload);
+  };
+
+  const ledgerIngestionWorker = opts.walletRegistry && opts.updateLedgerTransaction
+    ? new LedgerIngestionWorker({
+        client,
+        listWalletAddresses: async () => opts.walletRegistry!.list(),
+        updateTransaction: opts.updateLedgerTransaction,
+        onUpdate: (update) => {
+          broadcastWalletEvent(update.walletAddress, "confirmed", {
+            hash: update.hash,
+            status: update.status,
+            fee: update.fee,
+            ledger: update.ledger,
+          });
+        },
+      })
+    : undefined;
+  const publishAuditRoot = async (): Promise<void> => {
+    await auditLog.ready();
+    const root = auditLog.merkleRoot();
+    if (!root) return;
+    const timestamp = new Date().toISOString();
+    if (opts.publishAuditRoot) {
+      await opts.publishAuditRoot(root, timestamp);
+    } else if (opts.redis) {
+      await opts.redis.set(
+        `lumen:audit:merkle:${timestamp.slice(0, 13)}`,
+        root,
+        "EX",
+        365 * 24 * 60 * 60,
+      );
+    }
+  };
+  const auditRootInterval =
+    opts.publishAuditRoot || opts.redis
+      ? setInterval(() => {
+          publishAuditRoot().catch((error: unknown) => {
+            logger.error({ error }, "Failed to publish audit Merkle root");
+          });
+        }, 60 * 60 * 1000)
+      : null;
+  auditRootInterval?.unref();
+
+  auditWebSocketServer.on("connection", (socket: WebSocket) => {
+    auditClients.add(socket);
+    socket.on("close", () => {
+      auditClients.delete(socket);
+    });
+    socket.on("error", () => {
+      auditClients.delete(socket);
+    });
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    const pathname = (req.url ?? "").split("?")[0];
+    if (pathname === "/audit/stream") {
+      const authHeader = req.headers.authorization;
+      const bearerToken =
+        authHeader && authHeader.startsWith("Bearer ")
+          ? authHeader.substring(7).trim()
+          : undefined;
+      const urlObj = new URL(req.url ?? "", `http://${req.headers.host ?? "localhost"}`);
+      const queryToken = urlObj.searchParams.get("token") ?? undefined;
+      const apiKeyHeader = req.headers["x-api-key"] as string | undefined;
+      const providedKey = bearerToken || queryToken || apiKeyHeader;
+
+      const expectedApiKey = opts.apiKey || process.env.LUMEN_API_KEY;
+      const jwtSecret = process.env.JWT_SECRET;
+      const tenantStore = opts.tenantStore;
+
+      let authenticated = false;
+      let failureStatus = 401;
+
+      // 1. Check API key if configured
+      if (expectedApiKey) {
+        if (providedKey && providedKey === expectedApiKey) {
+          authenticated = true;
+        } else {
+          failureStatus = 401;
+          authenticated = false;
+        }
+      }
+
+      // 2. Check RBAC / JWT claims if configured. #634/#635 — verification uses
+      // the shared key set so rotated `kid`s and lifetime/skew bounds apply.
+      if (!authenticated && (opts.rbac || jwtSecret || opts.jwtKeySet)) {
+        if (!req.headers.authorization && providedKey) {
+          req.headers.authorization = `Bearer ${providedKey}`;
+        }
+        const claims = parseClaims(req as Request, {
+          keySet: jwtKeySetInstance,
+          maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+          clockSkewSeconds: opts.jwtClockSkewSeconds,
+        });
+        if (claims) {
+          const permissions = ROLE_PERMISSIONS[claims.role] ?? [];
+          if (permissions.includes("audit:read")) {
+            authenticated = true;
+          } else {
+            failureStatus = 403;
+            authenticated = false;
+          }
+        } else {
+          failureStatus = 401;
+          authenticated = false;
+        }
+      }
+
+      // 3. Check tenant store if configured
+      if (!authenticated && tenantStore) {
+        if (providedKey) {
+          const tenant = tenantStore.findByApiKeyHash(hashApiKey(providedKey));
+          if (tenant) {
+            const origin = req.headers.origin as string | undefined;
+            const allowedDomains = tenant.allowedDomains ?? [];
+            let domainAllowed = true;
+            if (allowedDomains.length > 0 && origin) {
+              try {
+                const host = new URL(origin).hostname.toLowerCase();
+                domainAllowed = allowedDomains.some((d) => {
+                  const norm = d.toLowerCase().trim();
+                  if (norm.startsWith("*.")) {
+                    return host.endsWith(norm.slice(1)) || host === norm.slice(2);
+                  }
+                  return host === norm;
+                });
+              } catch {
+                domainAllowed = false;
+              }
+            }
+            if (domainAllowed) {
+              authenticated = true;
+            } else {
+              failureStatus = 403;
+              authenticated = false;
+            }
+          } else {
+            failureStatus = 401;
+            authenticated = false;
+          }
+        } else {
+          failureStatus = 401;
+          authenticated = false;
+        }
+      }
+
+      // 4. If no authentication is configured at all, pass through
+      if (!expectedApiKey && !opts.rbac && !jwtSecret && !opts.jwtKeySet && !tenantStore) {
+        authenticated = true;
+      }
+
+      if (!authenticated) {
+        const statusText = failureStatus === 403 ? "Forbidden" : "Unauthorized";
+        socket.write(
+          `HTTP/1.1 ${failureStatus} ${statusText}\r\n` +
+            "Content-Type: text/plain\r\n" +
+            `Content-Length: ${statusText.length}\r\n` +
+            "Connection: close\r\n\r\n" +
+            statusText,
+        );
+        socket.destroy();
+        return;
+      }
+
+      auditWebSocketServer.handleUpgrade(req, socket, head, (ws) => {
+        auditWebSocketServer.emit("connection", ws, req);
+      });
+      return;
+    }
+
+    if (pathname === "/ws") {
+      walletWebSocketServer.server.handleUpgrade(req, socket, head, (ws) => {
+        walletWebSocketServer.server.emit("connection", ws, req);
+      });
+      return;
+    }
+
+    socket.destroy();
+  });
+
+  sponsorMonitorService.start();
+  ledgerIngestionWorker?.start();
+
+  server.listen(port, () => {
+    logger.info(
+      {
+        port,
+        network: client.config.network,
+        networks: networkRegistry ? networkRegistry.list().map((n) => n.network) : undefined,
+      },
+      `Lumen server listening on port ${port}`,
+    );
+    logger.info(
+      { cosigner: opts.cosignerSigner.publicKey(), feePayer: opts.feePayerSigner.publicKey() },
+      "Signer addresses initialized",
+    );
+  });
+
+  /**
+   * Stops accepting new connections and drains in-flight requests within the
+   * grace period. Used by the lifecycle handler (SIGINT/SIGTERM).
+   */
+  const shutdown = (gracePeriodMs: number = opts.shutdownGracePeriodMs ?? 15000): Promise<void> => {
+    sponsorMonitorService.stop();
+    ledgerIngestionWorker?.stop();
+    stellarRouter?.stop();
+    if (auditRootInterval) clearInterval(auditRootInterval);
+
+    for (const socket of auditClients) {
+      socket.close();
+    }
+    for (const socket of walletWebSocketServer.server.clients) {
+      socket.close();
+    }
+    auditWebSocketServer.close();
+    walletWebSocketServer.server.close();
+
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        clearInterval(checkInterval);
+        resolve();
+      };
+
+      const timeout = setTimeout(() => {
+        logger.error({ gracePeriodMs }, "Forced shutdown after grace period elapsed");
+        finish();
+      }, gracePeriodMs);
+      if (typeof timeout.unref === "function") timeout.unref();
+
+      // Stop accepting new connections; the callback fires once all in-flight
+      // requests have completed.
+      server.close(() => {
+        logger.info("HTTP server closed");
+        finish();
+      });
+
+      const checkInterval = setInterval(() => {
+        if (activeRequests === 0) {
+          server.close(() => {
+            logger.info("HTTP server closed");
+            finish();
+          });
+        }
+      }, 100);
+      if (typeof checkInterval.unref === "function") checkInterval.unref();
+    });
+  };
+
+  return {
+    app,
+    server,
+    client,
+    networkRegistry,
+    stellarRouter,
+    fraudDetector,
+    cosignerService,
+    feeSponsorService,
+    sponsorMonitorService,
+    ledgerIngestionWorker,
+    policyEngine,
+    webhookDispatcher,
+    auditWebSocketServer,
+    walletWebSocketServer: walletWebSocketServer.server,
+    broadcastAuditEvent,
+    broadcastWalletEvent,
+    auditLog,
+    reloadConfig,
+    shutdown,
+  };
+}

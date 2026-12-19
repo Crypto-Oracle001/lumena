@@ -74,6 +74,48 @@ export interface KeypairWalletResult {
   keypair: Keypair;
 }
 
+/**
+ * Thrown when a cosign approval returned by the backend is not bound to the
+ * expected transaction hash and/or network passphrase.
+ */
+export class CosignApprovalBindingError extends Error {
+  readonly expectedTransactionHash: string;
+  readonly actualTransactionHash?: string;
+  readonly expectedNetworkPassphrase: string;
+  readonly actualNetworkPassphrase?: string;
+
+  constructor(
+    message: string,
+    details: {
+      expectedTransactionHash: string;
+      actualTransactionHash?: string;
+      expectedNetworkPassphrase: string;
+      actualNetworkPassphrase?: string;
+    },
+  ) {
+    super(message);
+    this.name = "CosignApprovalBindingError";
+    this.expectedTransactionHash = details.expectedTransactionHash;
+    this.actualTransactionHash = details.actualTransactionHash;
+    this.expectedNetworkPassphrase = details.expectedNetworkPassphrase;
+    this.actualNetworkPassphrase = details.actualNetworkPassphrase;
+  }
+}
+
+export interface CosignApprovalRequest {
+  transactionHash: string;
+  networkPassphrase: string;
+  transactionXdr?: string;
+}
+
+export interface CosignApprovalResponse {
+  transactionHash?: string;
+  networkPassphrase?: string;
+  signedXdr?: string;
+  signature?: string;
+  [key: string]: unknown;
+}
+
 export function createSessionKey(durationSeconds: number = 3600): SessionKeyInfo {
   const keypair = Keypair.random();
   const expiresAt = crypto.now() + durationSeconds * 1000;
@@ -230,6 +272,67 @@ export class LumenClient {
       credentialId,
       keypair,
     };
+  }
+
+  /**
+   * Requests a cosign approval from the backend for a transaction.
+   *
+   * The request always includes the transaction hash and the network
+   * passphrase so the backend can bind its approval to both. The returned
+   * approval is validated against the expected hash and network before being
+   * returned; any mismatch throws a {@link CosignApprovalBindingError}.
+   *
+   * @param transactionXdr - base64-encoded transaction envelope
+   * @param path           - backend endpoint (defaults to `/cosign/approve`)
+   */
+  async requestCosignApproval(
+    transactionXdr: string,
+    path: string = "/cosign/approve",
+  ): Promise<CosignApprovalResponse> {
+    const tx = TransactionBuilder.fromXDR(transactionXdr, this.client.networkPassphrase);
+    const transactionHash = tx.hash().toString("hex");
+    const networkPassphrase = this.client.networkPassphrase;
+
+    const body: CosignApprovalRequest = {
+      transactionHash,
+      networkPassphrase,
+      transactionXdr,
+    };
+
+    const approval = await this.request<CosignApprovalResponse>("POST", path, body);
+
+    if (!approval || typeof approval !== "object") {
+      throw new CosignApprovalBindingError(
+        "Cosign approval response is missing or malformed",
+        { expectedTransactionHash: transactionHash, expectedNetworkPassphrase: networkPassphrase },
+      );
+    }
+
+    if (approval.transactionHash !== transactionHash) {
+      throw new CosignApprovalBindingError(
+        `Cosign approval transaction hash mismatch: expected ${transactionHash}, got ${String(approval.transactionHash)}`,
+        {
+          expectedTransactionHash: transactionHash,
+          actualTransactionHash: approval.transactionHash,
+          expectedNetworkPassphrase: networkPassphrase,
+          actualNetworkPassphrase: approval.networkPassphrase,
+        },
+      );
+    }
+
+    if (approval.networkPassphrase !== networkPassphrase) {
+      throw new CosignApprovalBindingError(
+        `Cosign approval network mismatch: expected ${networkPassphrase}, got ${String(approval.networkPassphrase)}`,
+        {
+          expectedTransactionHash: transactionHash,
+          actualTransactionHash: approval.transactionHash,
+          expectedNetworkPassphrase: networkPassphrase,
+          actualNetworkPassphrase: approval.networkPassphrase,
+        },
+      );
+    }
+
+    return approval;
   }
 
   async signWithPasskey(opts: {
@@ -679,6 +782,14 @@ export async function signWithPasskey(
   opts: { credentialId?: string; transactionXdr: string; username?: string },
 ): Promise<{ signedXdr: string; publicKey: string }> {
   return client.signWithPasskey(opts);
+}
+
+export async function requestCosignApproval(
+  client: LumenClient,
+  transactionXdr: string,
+  path?: string,
+): Promise<CosignApprovalResponse> {
+  return client.requestCosignApproval(transactionXdr, path);
 }
 
 export async function submitAndTrackTransaction(

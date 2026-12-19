@@ -1,33 +1,189 @@
-import { Networks, StrKey } from "@stellar/stellar-sdk";
+import { Networks, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
 import { z } from "zod";
 
-export const CosignRequestSchema = z.object({
-  xdr: z.string().min(1, "xdr is required"),
-  walletAddress: z.string().refine((val) => StrKey.isValidEd25519PublicKey(val), {
-    message: "walletAddress must be a valid Stellar public key",
-  }),
-  ip: z.string().min(1, "ip must not be empty").optional(),
-  country: z.string().min(1, "country must not be empty").optional(),
-});
+/**
+ * Maximum number of operations allowed in a single submitted transaction.
+ *
+ * Stellar's protocol limit is 100 operations per transaction. This default is
+ * used when no explicit limit is configured; callers may lower it (but should
+ * not raise it above the protocol limit).
+ */
+export const DEFAULT_MAX_OPERATIONS_PER_TRANSACTION = 100;
 
-export const CosignBatchRequestSchema = z.object({
-  transactions: z
-    .array(CosignRequestSchema)
-    .min(1, "At least one transaction is required")
-    .max(50, "A batch may contain at most 50 transactions"),
-});
+/**
+ * Resolve the effective maximum operation count for submitted transactions.
+ * Falls back to {@link DEFAULT_MAX_OPERATIONS_PER_TRANSACTION} when the
+ * configured value is undefined or not a positive integer.
+ */
+export function resolveMaxOperationsPerTransaction(configured?: number): number {
+  if (
+    configured !== undefined &&
+    Number.isInteger(configured) &&
+    configured > 0
+  ) {
+    return configured;
+  }
+  return DEFAULT_MAX_OPERATIONS_PER_TRANSACTION;
+}
 
-export const CosignAuthEntryRequestSchema = z.object({
-  entryXdr: z.string().min(1, "entryXdr is required"),
-  walletAddress: z.string().refine((val) => StrKey.isValidEd25519PublicKey(val), {
-    message: "walletAddress must be a valid Stellar public key",
-  }),
-  validUntilLedgerSeq: z.number().int().positive("validUntilLedgerSeq must be a positive integer"),
-});
+/**
+ * Count the operations in a base64-encoded Stellar transaction envelope.
+ *
+ * Returns `null` when the XDR cannot be parsed as a transaction envelope so
+ * callers can surface a clear validation error instead of throwing.
+ */
+export function countTransactionOperations(xdr: string): number | null {
+  try {
+    const tx = TransactionBuilder.fromXDR(xdr, Networks.TESTNET);
+    return tx.operations.length;
+  } catch {
+    return null;
+  }
+}
 
-export const FeeBumpRequestSchema = z.object({
-  xdr: z.string().min(1, "xdr is required"),
-});
+/**
+ * Build a Zod refinement that enforces the maximum operation count on a
+ * base64-encoded transaction envelope.
+ *
+ * Failure semantics:
+ *   - Unparseable XDR is rejected with a clear message.
+ *   - Transactions with more than `maxOperations` operations are rejected.
+ */
+function maxOperationsRefinement(maxOperations: number) {
+  return (val: string): boolean => {
+    const count = countTransactionOperations(val);
+    if (count === null) {
+      return false;
+    }
+    return count <= maxOperations;
+  };
+}
+
+function maxOperationsMessage(maxOperations: number): string {
+  return `transaction exceeds the maximum of ${maxOperations} operations`;
+}
+
+/**
+ * Schema for a cosign approval request.
+ *
+ * - `xdr`: base64-encoded transaction envelope. Must parse as a Stellar
+ *   transaction and contain no more than the configured maximum number of
+ *   operations (default: 100, the Stellar protocol limit).
+ * - `walletAddress`: Stellar public key of the signing wallet.
+ * - `transactionHash`: 64-character hex hash of the transaction being
+ *   approved. Approvals are bound to this hash so a signature cannot be
+ *   replayed against a different transaction.
+ * - `networkPassphrase`: canonical Stellar network passphrase the approval is
+ *   bound to. Approvals are network-scoped so a signature cannot be replayed
+ *   across networks.
+ * - `ip` / `country`: optional request metadata.
+ *
+ * Failure semantics: requests missing `transactionHash` or
+ * `networkPassphrase`, carrying a malformed hash, an unknown network
+ * passphrase, unparseable XDR, or too many operations are rejected.
+ */
+export function createCosignRequestSchema(maxOperations?: number) {
+  const limit = resolveMaxOperationsPerTransaction(maxOperations);
+  return z.object({
+    xdr: z
+      .string()
+      .min(1, "xdr is required")
+      .refine(maxOperationsRefinement(limit), {
+        message: maxOperationsMessage(limit),
+      }),
+    walletAddress: z.string().refine((val) => StrKey.isValidEd25519PublicKey(val), {
+      message: "walletAddress must be a valid Stellar public key",
+    }),
+    transactionHash: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/, "transactionHash must be a 64-character hex string"),
+    networkPassphrase: z
+      .string()
+      .refine(
+        (val) => (Object.values(STELLAR_NETWORKS) as string[]).includes(val),
+        {
+          message: `networkPassphrase must be one of: ${Object.values(STELLAR_NETWORKS).join(", ")}`,
+        },
+      ),
+    ip: z.string().min(1, "ip must not be empty").optional(),
+    country: z.string().min(1, "country must not be empty").optional(),
+  });
+}
+
+export const CosignRequestSchema = createCosignRequestSchema();
+
+export function createCosignBatchRequestSchema(maxOperations?: number) {
+  return z.object({
+    transactions: z
+      .array(createCosignRequestSchema(maxOperations))
+      .min(1, "At least one transaction is required")
+      .max(50, "A batch may contain at most 50 transactions"),
+  });
+}
+
+export const CosignBatchRequestSchema = createCosignBatchRequestSchema();
+
+/**
+ * Schema for a cosign auth-entry approval request.
+ *
+ * - `entryXdr`: base64-encoded Soroban authorization entry.
+ * - `walletAddress`: Stellar public key of the signing wallet.
+ * - `validUntilLedgerSeq`: positive integer ledger sequence.
+ * - `transactionHash`: 64-character hex hash of the transaction the auth
+ *   entry belongs to. Approvals are bound to this hash.
+ * - `networkPassphrase`: canonical Stellar network passphrase the approval is
+ *   bound to.
+ *
+ * Failure semantics: requests missing `transactionHash` or
+ * `networkPassphrase`, carrying a malformed hash, or an unknown network
+ * passphrase are rejected.
+ */
+export function createCosignAuthEntryRequestSchema() {
+  return z.object({
+    entryXdr: z.string().min(1, "entryXdr is required"),
+    walletAddress: z.string().refine((val) => StrKey.isValidEd25519PublicKey(val), {
+      message: "walletAddress must be a valid Stellar public key",
+    }),
+    validUntilLedgerSeq: z.number().int().positive("validUntilLedgerSeq must be a positive integer"),
+    transactionHash: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/, "transactionHash must be a 64-character hex string"),
+    networkPassphrase: z
+      .string()
+      .refine(
+        (val) => (Object.values(STELLAR_NETWORKS) as string[]).includes(val),
+        {
+          message: `networkPassphrase must be one of: ${Object.values(STELLAR_NETWORKS).join(", ")}`,
+        },
+      ),
+  });
+}
+
+export const CosignAuthEntryRequestSchema = createCosignAuthEntryRequestSchema();
+
+/**
+ * Schema for a fee-bump submission request.
+ *
+ * - `xdr`: base64-encoded fee-bump transaction envelope. Must parse as a
+ *   Stellar transaction and contain no more than the configured maximum number
+ *   of operations (default: 100, the Stellar protocol limit).
+ *
+ * Failure semantics: unparseable XDR or transactions exceeding the maximum
+ * operation count are rejected.
+ */
+export function createFeeBumpRequestSchema(maxOperations?: number) {
+  const limit = resolveMaxOperationsPerTransaction(maxOperations);
+  return z.object({
+    xdr: z
+      .string()
+      .min(1, "xdr is required")
+      .refine(maxOperationsRefinement(limit), {
+        message: maxOperationsMessage(limit),
+      }),
+  });
+}
+
+export const FeeBumpRequestSchema = createFeeBumpRequestSchema();
 
 /**
  * Destination memo requirement for payment policies (#652).

@@ -133,3 +133,26 @@ export {
   type ShutdownHandlerOpts,
   type ShutdownHandler,
 } from "./lifecycle.js";
+export {
+  parseJwtKeySet,
+  resolveJwtKeySet,
+  signJwt,
+  verifyJwtWithKeySet,
+  toJwks,
+  type JwtKey,
+  type JwtKeySet,
+  type JwtSignOptions,
+  type JwtVerifyOptions,
+  type JwtKeySetSource,
+  type JwksDocument,
+  type JwksKey,
+} from "./auth/jwt-keys.js";
+export {
+  csrfMiddleware,
+  originCheckMiddleware,
+  createCsrfToken,
+  verifyCsrfToken,
+  type CsrfMiddlewareOpts,
+  type OriginCheckOpts,
+  type CsrfTokenOptions,
+} from "./middleware/csrf.js";

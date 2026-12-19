@@ -1,8 +1,22 @@
 openapi: 3.0.3
 info:
   title: Lumen Server API
-  description: API specification and documentation portal for @lumen/server co-signing, fee sponsorship, and policy engine services.
+  description: >
+    API specification and documentation portal for @lumen/server co-signing,
+    fee sponsorship, and policy engine services.
+
+    Cookie-authenticated sessions are protected against cross-site request
+    forgery. State-changing requests (POST, PUT, PATCH, DELETE) that
+    authenticate via a session cookie must present a valid CSRF token in the
+    `X-CSRF-Token` header and must originate from an allowed origin. The token
+    is issued by the server (for example via `GET /auth/csrf-token`) and is
+    bound to the caller's session. Requests are rejected with `403` when the
+    token is missing, malformed, or does not match the session, or when the
+    `Origin` (or, if absent, `Referer`) header is not in the configured
+    allowlist. Requests authenticated with an API key or bearer token are not
+    subject to these checks.
   version: 0.1.0
+=======
 servers:
   - url: http://localhost:3000
     description: Local development server
@@ -79,8 +93,17 @@ paths:
   /cosign:
     post:
       summary: Cosign Transaction
-      description: Validates transaction operations against active policy rules and appends co-signer signature if approved.
+      description: >
+        Validates transaction operations against active policy rules and appends
+        co-signer signature if approved. The transaction must contain at most the
+        configured maximum number of operations (default 100, the Stellar protocol
+        limit); transactions exceeding the limit are rejected with 400 and
+        `max_operations_exceeded` before any policy evaluation or signing occurs.
+        On approval the response includes the transaction hash and network
+        passphrase the approval is bound to; approvals are only valid for that
+        exact transaction hash on that exact network.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -95,6 +118,14 @@ paths:
                   type: string
                   description: Stellar public key address of the originating wallet.
                   example: GAD7654...
+                networkPassphrase:
+                  type: string
+                  description: >
+                    Optional network passphrase the approval should be bound to.
+                    When omitted the server's configured network passphrase is
+                    used. A mismatch with the server's configured network is
+                    rejected with 400 and `network_mismatch`.
+                  example: Public Global Stellar Network ; September 2015
               required:
                 - xdr
                 - walletAddress
@@ -109,12 +140,29 @@ paths:
                   signedXdr:
                     type: string
                     example: AAAAAG...
+                  transactionHash:
+                    type: string
+                    description: >
+                      Hex-encoded SHA-256 hash of the transaction the approval is
+                      bound to. Consumers must verify this matches the transaction
+                      they submitted.
+                    example: 7f3b...
+                  networkPassphrase:
+                    type: string
+                    description: >
+                      Network passphrase the approval is bound to. Approvals are
+                      not valid on any other network.
+                    example: Public Global Stellar Network ; September 2015
                 required:
                   - signedXdr
+                  - transactionHash
+                  - networkPassphrase
         '400':
-          description: Invalid request validation error
-        '403':
-          description: Transaction denied by policy rules
+          description: >
+            Invalid request validation error, including transactions that exceed
+            the maximum operation count (`max_operations_exceeded`), malformed
+            fee-bump envelopes, or a network passphrase mismatch
+            (`network_mismatch`).
           content:
             application/json:
               schema:
@@ -122,6 +170,34 @@ paths:
                 properties:
                   error:
                     type: string
+                    enum:
+                      - invalid_request
+                      - max_operations_exceeded
+                      - invalid_fee_bump
+                      - network_mismatch
+                    example: max_operations_exceeded
+                  reason:
+                    type: string
+                    description: Human-readable reason the request was rejected.
+                    example: Transaction contains 101 operations, exceeding the maximum of 100
+                required:
+                  - error
+                  - reason
+        '403':
+          description: >
+            Transaction denied by policy rules, or the request failed CSRF /
+            Origin validation for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    description: >
+                      `policy_denied` when denied by policy rules;
+                      `csrf_token_invalid` or `origin_not_allowed` when CSRF or
+                      Origin validation fails.
                     example: policy_denied
                   reasonCode:
                     $ref: '#/components/schemas/PolicyReasonCode'
@@ -131,8 +207,8 @@ paths:
                     example: Spend limit exceeded
                 required:
                   - error
-                  - reasonCode
                   - reason
+=======
         '422':
           description: >
             Soroban simulation failed or exceeded the configured resource policy.
@@ -158,8 +234,16 @@ paths:
   /fee-bump:
     post:
       summary: Wrap Fee-Bump Transaction
-      description: Wraps a transaction envelope in a FeeBumpTransaction signed by the fee sponsor account.
+      description: >
+        Wraps a transaction envelope in a FeeBumpTransaction signed by the fee
+        sponsor account. Inner and outer transaction invariants are validated
+        before wrapping: the inner transaction must be a regular (non-fee-bump)
+        transaction envelope, must not already be a fee-bump, must contain at
+        least one operation and no more than the configured maximum operation
+        count, and the outer fee-bump fee must be at least the inner transaction
+        fee. Violations are rejected with 400 and `invalid_fee_bump`.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -183,13 +267,58 @@ paths:
                   feeBumpXdr:
                     type: string
                     example: AAAAAG...
+                  transactionHash:
+                    type: string
+                    description: Hex-encoded hash of the wrapped fee-bump transaction.
+                    example: 7f3b...
+                  innerTransactionHash:
+                    type: string
+                    description: Hex-encoded hash of the inner transaction.
+                    example: 9a1c...
+                  networkPassphrase:
+                    type: string
+                    description: Network passphrase the fee-bump envelope is valid for.
+                    example: Public Global Stellar Network ; September 2015
                 required:
                   - feeBumpXdr
+                  - transactionHash
+                  - innerTransactionHash
+                  - networkPassphrase
+        '400':
+          description: >
+            Invalid request or fee-bump invariant violation (e.g. inner envelope
+            is already a fee-bump, inner transaction has no operations, inner
+            transaction exceeds the maximum operation count, or the fee-bump fee
+            is lower than the inner transaction fee).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    enum:
+                      - invalid_request
+                      - invalid_fee_bump
+                      - max_operations_exceeded
+                    example: invalid_fee_bump
+                  reason:
+                    type: string
+                    description: Human-readable reason the fee-bump was rejected.
+                    example: Inner transaction is already a fee-bump transaction
+                required:
+                  - error
+                  - reason
   /fee-bump/submit:
     post:
       summary: Submit Fee-Bump Transaction
-      description: Wraps and immediately submits a transaction to the Stellar network using the fee sponsor account.
+      description: >
+        Wraps and immediately submits a transaction to the Stellar network using
+        the fee sponsor account. The same inner/outer fee-bump invariant checks
+        and maximum operation count enforcement as `/fee-bump` apply; violations
+        are rejected with 400 before submission.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -216,7 +345,37 @@ paths:
                   successful:
                     type: boolean
                     example: true
+                  networkPassphrase:
+                    type: string
+                    description: Network passphrase the transaction was submitted to.
+                    example: Public Global Stellar Network ; September 2015
+                required:
+                  - hash
+                  - successful
+        '400':
+          description: >
+            Invalid request, fee-bump invariant violation, or transaction
+            exceeding the maximum operation count.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    enum:
+                      - invalid_request
+                      - invalid_fee_bump
+                      - max_operations_exceeded
+                    example: max_operations_exceeded
+                  reason:
+                    type: string
+                    example: Transaction contains 101 operations, exceeding the maximum of 100
+                required:
+                  - error
+                  - reason
   /wallets:
+=======
     get:
       summary: List Registered Wallets
       description: Returns all wallet addresses registered in the WalletRegistry. Protected by API key authentication. Supports pagination via limit and offset query parameters.
@@ -280,6 +439,7 @@ paths:
       security:
         - bearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: address
           in: path
           required: true
@@ -288,6 +448,8 @@ paths:
           description: Stellar public key address of the wallet.
           example: GAD7654...
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -328,10 +490,17 @@ paths:
         '401':
           description: Missing or invalid API key
         '403':
-          description: Insufficient permissions
+          description: >
+            Insufficient permissions, or CSRF token missing/invalid or
+            Origin/Referer not allowed for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Wallet not found
   /wallet/create:
+=======
     post:
       summary: Create Seedless Wallet
       description: Provisions a new sponsored Stellar account with multi-signature key configuration.
@@ -481,8 +650,16 @@ paths:
           description: Missing or invalid API key
     post:
       summary: Create or Update Wallet Policy
-      description: Configures spend limit, velocity, or allowlist policy rules for a specific wallet.
+      description: >
+        Configures spend limit, velocity, or allowlist policy rules for a
+        specific wallet. When authenticated via a session cookie, the request
+        must include a valid `X-CSRF-Token` header and an allowed
+        `Origin`/`Referer`; otherwise the request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -510,7 +687,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Policy'
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /policy/{walletId}:
+=======
+>>
     get:
       summary: Get Wallet Policy
       description: Retrieves active policy rules for a given wallet address.
@@ -542,6 +729,7 @@ paths:
         policy version snapshot instead of the current policy; the response
         echoes the `policyVersion` used so callers can reproduce the decision.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: walletId
           in: path
           required: true
@@ -549,6 +737,8 @@ paths:
             type: string
           description: Stellar public key address of the wallet.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -577,6 +767,14 @@ paths:
                 $ref: '#/components/schemas/RuleEvaluationResult'
         '400':
           description: Invalid request or malformed XDR
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: No policy (or requested policy version) found for wallet
   /policy/{walletId}/preview:
@@ -653,6 +851,8 @@ paths:
           description: No policy found for wallet
 =======
   /policy/{id}/versions:
+=======
+>>
     get:
       summary: List Policy Versions
       description: >
@@ -727,6 +927,7 @@ paths:
         recorded as a new version (with `author` and `createdAt`) so history is
         never rewritten. Rolling back to the current version is rejected.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -734,6 +935,8 @@ paths:
             type: string
           description: Policy ID.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -758,9 +961,19 @@ paths:
           description: >
             Invalid rollback request (e.g. non-integer version, version equal to
             the current version, or target version was never approved).
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Policy or version not found
   /policy/templates:
+=======
+>>
     get:
       summary: List Policy Templates
       description: Returns the built-in named policy templates (conservative, payroll, dapp-session) validated against the rule schemas.
@@ -796,6 +1009,7 @@ paths:
       summary: Apply Policy Template
       description: Applies a named policy template to a wallet, creating a new policy version.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: name
           in: path
           required: true
@@ -804,6 +1018,8 @@ paths:
             enum: [conservative, payroll, dapp-session]
           description: Template name.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -825,9 +1041,19 @@ paths:
                 $ref: '#/components/schemas/Policy'
         '400':
           description: Invalid template or request
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Template not found
   /policy/{walletId}/export:
+=======
+>>
     get:
       summary: Export Wallet Policy
       description: >
@@ -858,8 +1084,15 @@ paths:
         Imports a JSON policy document, validating `schemaVersion` and all rules
         against the rule schemas before storing a new policy version. Unknown
         rule types, missing required fields, and unsupported schema versions are
-        rejected with 400 and a structured list of validation errors.
+        rejected with 400 and a structured list of validation errors. When
+        authenticated via a session cookie, the request must include a valid
+        `X-CSRF-Token` header and an allowed `Origin`/`Referer`; otherwise the
+        request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -878,7 +1111,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PolicyValidationError'
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /webhooks:
+=======
+>>
     get:
       summary: List Webhooks
       description: Returns all registered webhook configurations (secrets omitted).
@@ -893,8 +1136,16 @@ paths:
                   $ref: '#/components/schemas/WebhookConfig'
     post:
       summary: Register Webhook
-      description: Registers a new webhook endpoint to receive Lumen event notifications.
+      description: >
+        Registers a new webhook endpoint to receive Lumen event notifications.
+        When authenticated via a session cookie, the request must include a
+        valid `X-CSRF-Token` header and an allowed `Origin`/`Referer`; otherwise
+        the request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -909,11 +1160,22 @@ paths:
                 $ref: '#/components/schemas/WebhookConfig'
         '400':
           description: Invalid webhook configuration
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /webhooks/{id}:
+=======
+>>
     delete:
       summary: Delete Webhook
       description: Unregisters a webhook by its ID.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -923,8 +1185,18 @@ paths:
       responses:
         '204':
           description: Webhook deleted
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
+=======
+>>
     patch:
       summary: Update Webhook
       description: >
@@ -932,6 +1204,7 @@ paths:
         event list. At least one field must be provided. The webhook ID and secret
         cannot be changed.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -939,6 +1212,8 @@ paths:
             type: string
           description: Webhook ID.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -972,9 +1247,19 @@ paths:
                 $ref: '#/components/schemas/WebhookConfig'
         '400':
           description: Invalid patch payload
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
   /webhooks/dlq:
+=======
+>>
     get:
       summary: List Dead-Letter Deliveries
       description: >
@@ -1030,6 +1315,7 @@ paths:
       security:
         - bearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -1037,6 +1323,8 @@ paths:
             type: string
           description: Dead-letter entry ID.
       responses:
+=======
+>>
         '200':
           description: Replay attempted
           content:
@@ -1060,10 +1348,18 @@ paths:
         '401':
           description: Missing or invalid API key
         '403':
-          description: Insufficient permissions
+          description: >
+            Insufficient permissions, or CSRF token missing/invalid or
+            Origin/Referer not allowed for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Dead-letter entry not found
   /sponsor/funding/forecast:
+=======
+>>
     get:
       summary: Get Sponsor Funding Forecast
       description: >
@@ -1164,6 +1460,7 @@ paths:
         Useful for verifying endpoint reachability and HMAC signature validation
         logic without triggering real on-chain activity.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -1173,6 +1470,8 @@ paths:
       responses:
         '200':
           description: Test delivery attempted
+=======
+>>
           content:
             application/json:
               schema:
@@ -1200,15 +1499,61 @@ paths:
                     type: integer
                     description: Round-trip time in milliseconds.
                     example: 142
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
 components:
+  parameters:
+    CsrfTokenHeader:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      description: >
+        CSRF token bound to the caller's session. Required for state-changing
+        requests (POST, PUT, PATCH, DELETE) that authenticate via a session
+        cookie; ignored for API-key/bearer-authenticated requests. A missing,
+        malformed, or mismatched token results in `403` with error
+        `csrf_token_invalid`.
+      schema:
+        type: string
+      example: 8f3c1a2b4d5e6f70
   securitySchemes:
     ApiKeyAuth:
       type: apiKey
       in: header
       name: x-api-key
   schemas:
+    CsrfFailure:
+      type: object
+      description: >
+        Returned when a cookie-authenticated state-changing request fails CSRF
+        or Origin/Referer validation.
+      properties:
+        error:
+          type: string
+          enum: [csrf_token_invalid, origin_not_allowed]
+          description: >
+            `csrf_token_invalid` when the `X-CSRF-Token` header is missing,
+            malformed, or does not match the session; `origin_not_allowed` when
+            the `Origin` (or fallback `Referer`) header is not in the configured
+            allowlist.
+          example: csrf_token_invalid
+        reason:
+          type: string
+          description: Human-readable explanation of the rejection.
+          example: Missing or invalid CSRF token
+      required:
+        - error
+        - reason
+=======
+>>
     SimulationSummary:
       type: object
       description: Summary of a Soroban simulateTransaction result, recorded in the audit log.
@@ -1484,12 +1829,21 @@ components:
         - required
     MaxOperationsRule:
       type: object
+      description: >
+        Limits the number of operations a transaction may contain. Transactions
+        with more operations than `maxOperations` are denied with
+        `MAX_OPERATIONS_EXCEEDED`. Independently of any policy rule, the server
+        enforces a hard maximum operation count on every submitted transaction
+        (default 100, the Stellar protocol limit); transactions exceeding it are
+        rejected with 400 and `max_operations_exceeded` before policy evaluation.
       properties:
         type:
           type: string
           enum: [max_operations]
         maxOperations:
           type: integer
+          minimum: 1
+          maximum: 100
           example: 5
       required:
         - type
@@ -2071,3 +2425,37 @@ x-idempotency:
     description: >
       An idempotency key was reused with a different request payload, or the
       original request is still in flight.
+>>
+x-transaction-limits:
+  description: >
+    Hard limits enforced on every submitted transaction envelope before policy
+    evaluation, simulation, or signing. Violations are rejected with 400 and a
+    structured `{ error, reason }` body.
+  maxOperations:
+    description: >
+      Maximum number of operations permitted in a submitted transaction
+      (including the inner transaction of a fee-bump envelope). Defaults to 100,
+      the Stellar protocol limit. Exceeding it returns `max_operations_exceeded`.
+    config:
+      MAX_OPERATIONS_PER_TRANSACTION:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 100
+        description: Maximum operations allowed per submitted transaction.
+  feeBumpInvariants:
+    description: >
+      Inner and outer fee-bump invariants validated before wrapping or
+      submitting. Violations return `invalid_fee_bump`.
+    rules:
+      - The inner envelope must be a regular transaction envelope, not a fee-bump.
+      - The inner transaction must contain at least one operation.
+      - The inner transaction must not exceed the maximum operation count.
+      - The outer fee-bump fee must be greater than or equal to the inner transaction fee.
+  approvalBinding:
+    description: >
+      Cosign approvals are bound to the exact transaction hash and network
+      passphrase. The `/cosign` response returns `transactionHash` and
+      `networkPassphrase`; consumers must verify both before broadcasting.
+      A request whose `networkPassphrase` does not match the server's
+      configured network is rejected with 400 and `network_mismatch`.

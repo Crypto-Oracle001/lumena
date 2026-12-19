@@ -2,15 +2,21 @@ import { describe, it, expect } from "vitest";
 import {
   CosignRequestSchema,
   FeeBumpRequestSchema,
+  MAX_TRANSACTION_OPERATIONS,
   PolicyRequestSchema,
   WalletPatchSchema,
 } from "../validation.js";
 
 describe("validation schemas", () => {
+  const VALID_TX_HASH = "a".repeat(64);
+  const VALID_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
+
   it("validates valid cosign requests", () => {
     const valid = {
       xdr: "AAAA...",
       walletAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      transactionHash: VALID_TX_HASH,
+      networkPassphrase: VALID_NETWORK_PASSPHRASE,
     };
     const result = CosignRequestSchema.safeParse(valid);
     expect(result.success).toBe(true);
@@ -22,10 +28,59 @@ describe("validation schemas", () => {
     expect(result.success).toBe(false);
   });
 
+  it("rejects cosign requests missing transactionHash", () => {
+    const result = CosignRequestSchema.safeParse({
+      xdr: "AAAA...",
+      walletAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      networkPassphrase: VALID_NETWORK_PASSPHRASE,
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.flatten().fieldErrors.transactionHash).toBeDefined();
+    }
+  });
+
+  it("rejects cosign requests missing networkPassphrase", () => {
+    const result = CosignRequestSchema.safeParse({
+      xdr: "AAAA...",
+      walletAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      transactionHash: VALID_TX_HASH,
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.flatten().fieldErrors.networkPassphrase).toBeDefined();
+    }
+  });
+
+  it("rejects cosign requests with a malformed transactionHash", () => {
+    const result = CosignRequestSchema.safeParse({
+      xdr: "AAAA...",
+      walletAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      transactionHash: "not-a-hash",
+      networkPassphrase: VALID_NETWORK_PASSPHRASE,
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.flatten().fieldErrors.transactionHash).toBeDefined();
+    }
+  });
+
+  it("rejects cosign requests with an empty networkPassphrase", () => {
+    const result = CosignRequestSchema.safeParse({
+      xdr: "AAAA...",
+      walletAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      transactionHash: VALID_TX_HASH,
+      networkPassphrase: "",
+    });
+    expect(result.success).toBe(false);
+  });
+
   it("rejects cosign requests with invalid Stellar public key", () => {
     const invalidAddress = {
       xdr: "AAAA...",
       walletAddress: "not-a-valid-stellar-address",
+      transactionHash: VALID_TX_HASH,
+      networkPassphrase: VALID_NETWORK_PASSPHRASE,
     };
     const result = CosignRequestSchema.safeParse(invalidAddress);
     expect(result.success).toBe(false);
@@ -40,6 +95,8 @@ describe("validation schemas", () => {
     const invalidAddress = {
       xdr: "AAAA...",
       walletAddress: "GBADCHECKSUMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      transactionHash: VALID_TX_HASH,
+      networkPassphrase: VALID_NETWORK_PASSPHRASE,
     };
     const result = CosignRequestSchema.safeParse(invalidAddress);
     expect(result.success).toBe(false);
@@ -54,6 +111,41 @@ describe("validation schemas", () => {
     const valid = { xdr: "AAAA..." };
     const result = FeeBumpRequestSchema.safeParse(valid);
     expect(result.success).toBe(true);
+  });
+
+  it("accepts fee bump requests at the maximum operation count boundary", () => {
+    const result = FeeBumpRequestSchema.safeParse({
+      xdr: "AAAA...",
+      operationCount: MAX_TRANSACTION_OPERATIONS,
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects fee bump requests exceeding the maximum operation count", () => {
+    const result = FeeBumpRequestSchema.safeParse({
+      xdr: "AAAA...",
+      operationCount: MAX_TRANSACTION_OPERATIONS + 1,
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.flatten().fieldErrors.operationCount).toBeDefined();
+    }
+  });
+
+  it("rejects fee bump requests with a non-positive operation count", () => {
+    const result = FeeBumpRequestSchema.safeParse({
+      xdr: "AAAA...",
+      operationCount: 0,
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects fee bump requests with a non-integer operation count", () => {
+    const result = FeeBumpRequestSchema.safeParse({
+      xdr: "AAAA...",
+      operationCount: 1.5,
+    });
+    expect(result.success).toBe(false);
   });
 
   it("validates policy requests", () => {

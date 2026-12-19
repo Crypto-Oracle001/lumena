@@ -1,5 +1,5 @@
 export { LumenClient, createSessionKey } from "./client.js";
-export { LumenApiError, LumenTimeoutError } from "./errors.js";
+export { LumenApiError, LumenTimeoutError, CosignBindingError } from "./errors.js";
 export { subscribe, LumenWebSocketClient } from "./websocket.js";
 export type {
   KeypairWalletResult,

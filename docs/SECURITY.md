@@ -111,21 +111,149 @@ Run `pnpm audit` regularly and update dependencies promptly when security adviso
 
 **Caveat:** JavaScript runtimes cannot guarantee memory zeroisation. The garbage collector may copy buffers, strings are immutable and cannot be overwritten, and the engine may retain copies in registers, caches, or heap snapshots. Best-effort zeroisation narrows the exposure window but does not eliminate it — treat process memory as potentially recoverable and prefer hardware-backed signers (`AwsKmsSigner`, `GcpKmsSigner`, `VaultSigner`) for keys protecting real funds.
 
-### 8. Share SEP-10 Consumed-Challenge State Across Instances
+### 8. Rotate JWT Signing Keys with `kid`
 
-SEP-10 challenges are single-use: once a challenge has been verified, its identifier must be rejected if replayed. By default the consumed-challenge set is held in process memory, which is only safe when a single server instance handles all authentication traffic. When running multiple instances behind a load balancer, a challenge consumed by one instance would still be accepted by another, allowing replay.
+Lumen supports signing-key rotation for JWTs using the standard `kid` (key ID) header so that keys can be rolled without invalidating active sessions.
 
-Configure a shared store so all instances observe the same consumed-challenge state:
+**Configuration**
 
-- Set `SEP10_CHALLENGE_STORE=redis` (or pass `sep10ChallengeStore: 'redis'` in `ServerOpts`) to use the Redis-backed store.
-- Set `REDIS_URL` (or pass `redisUrl` in `ServerOpts`) to point at the shared Redis instance. All instances must use the same Redis database.
-- The default `memory` store remains the backwards-compatible default for single-instance deployments.
+- Provide a key set of one or more signing keys, each with a unique `kid` and its secret/private key material. The first key (or the key explicitly marked as active) is used to sign new tokens.
+- Tokens are always signed with a `kid` header identifying the key that produced them.
+- Verification resolves the key by the token's `kid` header. Tokens without a `kid` are rejected once rotation is enabled (unless a single legacy key is explicitly configured for backwards compatibility).
 
-**TTL behaviour:** Each consumed challenge is written with a TTL equal to the challenge's remaining validity window plus a clock-skew margin, so entries expire automatically and the store does not grow without bound. A challenge whose TTL has elapsed is no longer valid anyway, so expiry never re-enables a replay.
+**Rotation procedure**
 
-**Clock-skew margin:** Instances may have slightly different clocks. The TTL is extended by a configurable skew margin (`SEP10_CHALLENGE_TTL_SKEW_MS`, default 60 seconds) so that an entry is never evicted before every instance considers the challenge expired. Do not set this to zero in multi-instance deployments.
+1. Add the new key to the key set (with a new `kid`) while keeping the previous key(s) available for verification.
+2. Switch the active signing key to the new `kid`.
+3. Wait at least the maximum token lifetime (see below) so all previously issued tokens have expired.
+4. Remove the retired key from the key set.
 
-**Failure semantics (fail-closed):** If the shared store is unreachable or returns an error while checking or recording a consumed challenge, verification **fails closed** — the challenge is rejected and the request returns an error rather than being treated as unused. This prevents an outage of the shared store from silently disabling replay protection. Ensure Redis is monitored and highly available, and size its eviction policy so consumed-challenge keys are not evicted early (use `noeviction` or a policy that does not evict volatile keys under memory pressure).
+**Failure semantics**
+
+- Unknown or missing `kid` → token is rejected as invalid (verification failure), never silently verified against an arbitrary key.
+- Duplicate `kid` values in the key set → configuration error at startup.
+- Key material is never logged; only `kid` identifiers may appear in logs.
+
+### 9. Enforce Maximum JWT Lifetime and Bounded Clock Skew
+
+To limit the blast radius of a leaked token, Lumen enforces an upper bound on token lifetime and a bounded tolerance for clock skew.
+
+**Configuration**
+
+- **Maximum lifetime**: tokens whose `exp - iat` (or `exp - nbf`) exceeds the configured maximum are rejected, even if the signature is valid. Configure a conservative maximum (for example, 15 minutes for access tokens) and issue short-lived tokens with refresh.
+- **Clock skew**: verification allows a small, bounded skew (default: a few seconds, e.g. 30–60s) when checking `nbf` and `exp`. The skew is capped at a hard upper bound; configuring a larger value is rejected as a configuration error.
+
+**Failure semantics**
+
+- Token with `exp` in the past (beyond the allowed skew) → rejected as expired.
+- Token with `nbf` in the future (beyond the allowed skew) → rejected as not yet valid.
+- Token whose lifetime exceeds the configured maximum → rejected as invalid, regardless of signature validity.
+- Missing `exp` → rejected (tokens must be time-bounded).
+- Invalid/negative skew configuration → configuration error at startup.
+
+### 10. CSRF and Origin Checks for Cookie-Authenticated Sessions
+
+When sessions are carried in cookies, Lumen requires both CSRF protection and Origin validation to prevent cross-site request forgery.
+
+**Configuration**
+
+- **Origin check**: configure an explicit allowlist of trusted origins. Requests to state-changing endpoints (non-`GET`/`HEAD`/`OPTIONS`) must carry an `Origin` (or `Referer`) header matching the allowlist. Requests with a missing or mismatched origin are rejected.
+- **CSRF token**: issue a per-session CSRF token (double-submit cookie or synchronizer token) and require it on state-changing requests via a dedicated header (e.g. `X-CSRF-Token`). The token must match the session-bound value using a constant-time comparison.
+- **Cookie attributes**: session cookies must be set with `HttpOnly`, `Secure` (in production), and an appropriate `SameSite` policy (`Lax` or `Strict`).
+
+**Failure semantics**
+
+- Missing or mismatched `Origin`/`Referer` on a state-changing request → `403 Forbidden`.
+- Missing or invalid CSRF token → `403 Forbidden`; the session is not mutated.
+- Safe methods (`GET`, `HEAD`, `OPTIONS`) are exempt from CSRF token checks but still subject to origin checks where applicable.
+- Origin allowlist entries must be exact scheme + host (+ port); wildcard or malformed entries are rejected as a configuration error at startup.
+
+---
+
+## Built-in Security Controls
+
+The following controls are enforced by the Lumen packages themselves. Each section documents the expected behavior, configuration, and failure semantics.
+
+### Log Redaction
+
+Lumen redacts sensitive material before anything is written to logs.
+
+**Behavior**
+
+- `Authorization` headers (any casing, e.g. `authorization`, `Authorization`) are replaced with a fixed placeholder (`[REDACTED]`). The scheme and credential are never emitted.
+- Signing payloads (XDR envelopes, transaction hashes, and raw signing input passed to signers) are redacted from log output.
+- Redaction is applied recursively to nested objects and arrays, and is applied to both structured logger fields and formatted messages.
+- Redaction is best-effort and never throws: if a value cannot be inspected (e.g. a circular reference or a getter that throws), the value is replaced with the placeholder rather than logged verbatim.
+
+**Configuration**
+
+- Redaction is **enabled by default** and requires no configuration.
+- Additional sensitive keys can be added via the logger's `redactKeys` option (an array of key names or patterns). The default set always includes authorization headers and signing payloads and cannot be disabled.
+- Redaction applies to the built-in logger used by `@lumen/server`; custom loggers passed by integrators are responsible for their own redaction.
+
+**Failure semantics**
+
+- Redaction failures are swallowed and degrade to redacting the entire offending value. A redaction failure must never cause a request to fail or leak the original value.
+- Logging never blocks or alters request handling.
+
+### Maximum Operation Count on Submitted Transactions
+
+Submitted transactions are bounded to prevent resource-exhaustion and fee-drain attacks.
+
+**Behavior**
+
+- Every transaction submitted to `/cosign` and `/fee-bump` is checked for its operation count before any signing or policy evaluation occurs.
+- Transactions with zero operations or with more operations than the configured maximum are rejected.
+
+**Configuration**
+
+- `MAX_OPERATIONS` (or `maxOperations` in `ServerOpts`) sets the maximum number of operations per transaction.
+- The default is **100**, matching the Stellar network protocol limit. Values must be positive integers; invalid configuration fails fast at server startup.
+
+**Failure semantics**
+
+- Exceeding the limit returns HTTP `400` with a structured error (`code: "MAX_OPERATIONS_EXCEEDED"`) and the observed and maximum counts. No signing, fee-bumping, or policy side effects occur.
+- Malformed transactions that cannot be parsed are rejected with `400` (`code: "INVALID_TRANSACTION"`).
+
+### Fee-Bump Inner and Outer Transaction Invariants
+
+Fee-bump requests are validated against the invariants required by the Stellar protocol before the fee payer signs.
+
+**Behavior**
+
+- The outer fee-bump transaction must contain exactly one operation, and that operation must be a fee-bump operation.
+- The inner transaction must be present, must not itself be a fee-bump transaction (no nested fee bumps), and must have a valid sequence number and source account.
+- The fee-bump fee must be greater than or equal to the inner transaction's fee, and the fee-bump source account must be a valid, funded account.
+- The inner transaction's signatures are preserved; the fee payer only adds its signature to the outer envelope.
+
+**Configuration**
+
+- No configuration is required; these invariants are always enforced.
+
+**Failure semantics**
+
+- Any violated invariant returns HTTP `400` with a structured error (`code: "INVALID_FEE_BUMP"`) describing which invariant failed. The fee payer never signs an envelope that fails validation.
+- Validation happens before policy evaluation and before any network submission.
+
+### Co-Sign Approval Binding
+
+Co-sign approvals are cryptographically bound to the exact transaction and network they were issued for, preventing replay and cross-network reuse.
+
+**Behavior**
+
+- Each approval is bound to the transaction hash (the hash of the transaction envelope being co-signed) and to the Stellar network passphrase / network identifier.
+- An approval issued for one transaction hash or network cannot be used to authorize a different transaction or the same transaction on another network.
+- The binding is verified at co-sign time, before the co-signer key is used.
+
+**Configuration**
+
+- The network is taken from the server's configured `NETWORK_PASSPHRASE` (or `networkPassphrase` in `ServerOpts`). There is no per-request override.
+- Approvals carry their binding in the signed approval payload; no additional configuration is required.
+
+**Failure semantics**
+
+- A mismatched transaction hash or network returns HTTP `400` with a structured error (`code: "APPROVAL_BINDING_MISMATCH"`). The co-signer does not sign.
+- Approvals that are missing a binding, malformed, or expired are rejected with the same error code. Failures are logged (with redaction applied) and never fall back to unbound signing.
 
 ---
 

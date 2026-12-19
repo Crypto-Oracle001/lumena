@@ -6,8 +6,12 @@ import { WebSocket } from "ws";
 import crypto from "node:crypto";
 import http from "node:http";
 
-function signJwt(payload: object, secret: string): string {
-  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+function signJwt(payload: object, secret: string, kid?: string): string {
+  const headerObj: Record<string, unknown> = { alg: "HS256", typ: "JWT" };
+  if (kid !== undefined) {
+    headerObj.kid = kid;
+  }
+  const header = Buffer.from(JSON.stringify(headerObj)).toString("base64url");
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const signature = crypto
     .createHmac("sha256", secret)
@@ -389,5 +393,316 @@ describe("Audit export endpoint", () => {
       Buffer.from(manifest.signature, "base64"),
     );
     expect(valid).toBe(true);
+  });
+});
+
+async function connectAuditWs(
+  url: string,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url);
+    ws.on("open", () => {
+      ws.close();
+      resolve({ ok: true });
+    });
+    ws.on("error", (err) => {
+      resolve({ ok: false, message: err.message });
+    });
+  });
+}
+
+describe("JWT signing-key rotation with kid", () => {
+  const activeSecret = "rotation-active-secret-1";
+  const previousSecret = "rotation-previous-secret-0";
+  const activeKid = "key-2024-02";
+  const previousKid = "key-2024-01";
+
+  let serverResult: ServerResult;
+  let wsUrl: string;
+
+  beforeAll(async () => {
+    const cosignerKeypair = Keypair.random();
+    const feePayerKeypair = Keypair.random();
+    process.env.JWT_SECRET = activeSecret;
+    process.env.JWT_SECRET_PREVIOUS = previousSecret;
+    process.env.JWT_ACTIVE_KID = activeKid;
+    process.env.JWT_PREVIOUS_KID = previousKid;
+    serverResult = createServer({
+      port: 0,
+      network: "local",
+      cosignerSigner: new EnvSigner(cosignerKeypair.secret()),
+      feePayerSigner: new EnvSigner(feePayerKeypair.secret()),
+      rbac: {},
+    });
+    await new Promise<void>((resolve) => serverResult.server.once("listening", resolve));
+    const address = serverResult.server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Test server did not bind to TCP port");
+    }
+    wsUrl = `ws://127.0.0.1:${address.port}/audit/stream`;
+  });
+
+  afterAll(async () => {
+    serverResult.sponsorMonitorService.stop();
+    delete process.env.JWT_SECRET;
+    delete process.env.JWT_SECRET_PREVIOUS;
+    delete process.env.JWT_ACTIVE_KID;
+    delete process.env.JWT_PREVIOUS_KID;
+    await new Promise<void>((resolve) => serverResult.server.close(() => resolve()));
+  });
+
+  it("accepts a token signed with the active key and matching kid", async () => {
+    const token = signJwt(
+      { sub: "auditor-1", role: "auditor", exp: Math.floor(Date.now() / 1000) + 3600 },
+      activeSecret,
+      activeKid,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(true);
+  });
+
+  it("accepts a token signed with the previous key during rotation overlap", async () => {
+    const token = signJwt(
+      { sub: "auditor-2", role: "auditor", exp: Math.floor(Date.now() / 1000) + 3600 },
+      previousSecret,
+      previousKid,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects a token whose kid does not match the signing key", async () => {
+    const token = signJwt(
+      { sub: "auditor-3", role: "auditor", exp: Math.floor(Date.now() / 1000) + 3600 },
+      activeSecret,
+      previousKid,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects a token with an unknown kid", async () => {
+    const token = signJwt(
+      { sub: "auditor-4", role: "auditor", exp: Math.floor(Date.now() / 1000) + 3600 },
+      activeSecret,
+      "key-does-not-exist",
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects a token signed with an unknown secret", async () => {
+    const token = signJwt(
+      { sub: "auditor-5", role: "auditor", exp: Math.floor(Date.now() / 1000) + 3600 },
+      "some-other-secret",
+      activeKid,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects malformed tokens", async () => {
+    for (const bad of ["not-a-jwt", "a.b", "a.b.c.d", ""]) {
+      const result = await connectAuditWs(`${wsUrl}?token=${bad}`);
+      expect(result.ok).toBe(false);
+    }
+  });
+});
+
+describe("JWT maximum lifetime and bounded clock skew", () => {
+  const jwtSecret = "lifetime-test-secret";
+  const maxLifetimeSeconds = 3600;
+  const clockSkewSeconds = 30;
+
+  let serverResult: ServerResult;
+  let wsUrl: string;
+
+  beforeAll(async () => {
+    const cosignerKeypair = Keypair.random();
+    const feePayerKeypair = Keypair.random();
+    process.env.JWT_SECRET = jwtSecret;
+    process.env.JWT_MAX_LIFETIME_SECONDS = String(maxLifetimeSeconds);
+    process.env.JWT_CLOCK_SKEW_SECONDS = String(clockSkewSeconds);
+    serverResult = createServer({
+      port: 0,
+      network: "local",
+      cosignerSigner: new EnvSigner(cosignerKeypair.secret()),
+      feePayerSigner: new EnvSigner(feePayerKeypair.secret()),
+      rbac: {},
+    });
+    await new Promise<void>((resolve) => serverResult.server.once("listening", resolve));
+    const address = serverResult.server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Test server did not bind to TCP port");
+    }
+    wsUrl = `ws://127.0.0.1:${address.port}/audit/stream`;
+  });
+
+  afterAll(async () => {
+    serverResult.sponsorMonitorService.stop();
+    delete process.env.JWT_SECRET;
+    delete process.env.JWT_MAX_LIFETIME_SECONDS;
+    delete process.env.JWT_CLOCK_SKEW_SECONDS;
+    await new Promise<void>((resolve) => serverResult.server.close(() => resolve()));
+  });
+
+  it("accepts a token within the maximum lifetime", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = signJwt({ sub: "auditor-1", role: "auditor", iat: now, exp: now + 600 }, jwtSecret);
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(true);
+  });
+
+  it("accepts a token at the exact maximum lifetime boundary", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = signJwt(
+      { sub: "auditor-2", role: "auditor", iat: now, exp: now + maxLifetimeSeconds },
+      jwtSecret,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects a token exceeding the maximum lifetime", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = signJwt(
+      { sub: "auditor-3", role: "auditor", iat: now, exp: now + maxLifetimeSeconds + 1 },
+      jwtSecret,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(false);
+  });
+
+  it("accepts a token within the bounded clock skew window", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = signJwt(
+      { sub: "auditor-4", role: "auditor", iat: now + clockSkewSeconds, exp: now + 600 },
+      jwtSecret,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects a token with excessive clock skew", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = signJwt(
+      { sub: "auditor-5", role: "auditor", iat: now + clockSkewSeconds + 60, exp: now + 600 },
+      jwtSecret,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects an expired token beyond the clock skew window", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = signJwt(
+      { sub: "auditor-6", role: "auditor", iat: now - 600, exp: now - clockSkewSeconds - 60 },
+      jwtSecret,
+    );
+    const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects tokens with malformed lifetime claims", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const malformedPayloads: object[] = [
+      { sub: "auditor-7", role: "auditor", exp: "not-a-number" },
+      { sub: "auditor-8", role: "auditor", exp: now + 600, iat: "not-a-number" },
+      { sub: "auditor-9", role: "auditor", exp: now + 600, iat: now + 600 },
+      { sub: "auditor-10", role: "auditor", iat: now },
+    ];
+    for (const payload of malformedPayloads) {
+      const token = signJwt(payload, jwtSecret);
+      const result = await connectAuditWs(`${wsUrl}?token=${token}`);
+      expect(result.ok).toBe(false);
+    }
+  });
+});
+
+describe("CSRF and Origin checks for cookie-authenticated sessions", () => {
+  const apiKey = "test-secret-api-key-csrf";
+  const allowedOrigin = "https://console.example.com";
+  const csrfCookieName = "lumen_csrf";
+  const sessionCookieName = "lumen_session";
+
+  let serverResult: ServerResult;
+  let port: number;
+
+  beforeAll(async () => {
+    const cosignerKeypair = Keypair.random();
+    const feePayerKeypair = Keypair.random();
+    process.env.CSRF_ALLOWED_ORIGINS = allowedOrigin;
+    serverResult = createServer({
+      port: 0,
+      network: "local",
+      cosignerSigner: new EnvSigner(cosignerKeypair.secret()),
+      feePayerSigner: new EnvSigner(feePayerKeypair.secret()),
+      apiKey,
+      rbac: {},
+    });
+    await new Promise<void>((resolve) => serverResult.server.once("listening", resolve));
+    const address = serverResult.server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Test server did not bind to TCP port");
+    }
+    port = address.port;
+  });
+
+  afterAll(async () => {
+    serverResult.sponsorMonitorService.stop();
+    delete process.env.CSRF_ALLOWED_ORIGINS;
+    await new Promise<void>((resolve) => serverResult.server.close(() => resolve()));
+  });
+
+  function cookieHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      Cookie: `${sessionCookieName}=${apiKey}; ${csrfCookieName}=csrf-token-value`,
+      ...extra,
+    };
+  }
+
+  it("allows safe methods without CSRF token or Origin header", async () => {
+    const res = await httpGet(port, "/audit/export?format=jsonl", {
+      Cookie: `${sessionCookieName}=${apiKey}`,
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it("allows a cookie-authenticated request with valid CSRF token and allowed Origin", async () => {
+    const res = await httpGet(port, "/audit/export?format=jsonl", cookieHeaders({
+      Origin: allowedOrigin,
+      "X-CSRF-Token": "csrf-token-value",
+    }));
+    expect(res.status).toBe(200);
+  });
+
+  it("rejects a cookie-authenticated request missing the CSRF token", async () => {
+    const res = await httpGet(port, "/audit/export?format=jsonl", cookieHeaders({
+      Origin: allowedOrigin,
+    }));
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects a cookie-authenticated request with an invalid CSRF token", async () => {
+    const res = await httpGet(port, "/audit/export?format=jsonl", cookieHeaders({
+      Origin: allowedOrigin,
+      "X-CSRF-Token": "wrong-token",
+    }));
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects a cookie-authenticated request from a disallowed Origin", async () => {
+    const res = await httpGet(port, "/audit/export?format=jsonl", cookieHeaders({
+      Origin: "https://evil.example.com",
+      "X-CSRF-Token": "csrf-token-value",
+    }));
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects a cookie-authenticated request with no Origin header", async () => {
+    const res = await httpGet(port, "/audit/export?format=jsonl", cookieHeaders({
+      "X-CSRF-Token": "csrf-token-value",
+    }));
+    expect(res.status).toBe(403);
   });
 });

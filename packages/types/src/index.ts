@@ -989,3 +989,53 @@ export type { SponsorWithdrawalAuditRecord } from "./sponsor.js";
  * ```
  */
 export type { SponsorWithdrawalResult } from "./sponsor.js";
+
+/**
+ * Configuration for enforcing the maximum number of operations allowed in a
+ * submitted transaction.
+ *
+ * @example
+ * ```ts
+ * const config: MaxOperationsConfig = { maxOperations: 100 };
+ * ```
+ */
+export type { MaxOperationsConfig } from "./security.js";
+
+/**
+ * Stable machine-readable reason codes returned when fee-bump inner and outer
+ * transaction invariants are violated.
+ *
+ * @example
+ * ```ts
+ * const code: FeeBumpInvariantCode = "FEE_BUMP_INNER_NOT_FEE_BUMPABLE";
+ * ```
+ */
+export type { FeeBumpInvariantCode } from "./security.js";
+
+/**
+ * Result of validating fee-bump inner and outer transaction invariants.
+ *
+ * @example
+ * ```ts
+ * const result: FeeBumpValidationResult = {
+ *   valid: false,
+ *   code: "FEE_BUMP_INNER_NOT_FEE_BUMPABLE",
+ *   message: "Inner transaction cannot be fee-bumped",
+ * };
+ * ```
+ */
+export type { FeeBumpValidationResult } from "./security.js";
+
+/**
+ * Binding of a cosign approval to a specific transaction hash and network so
+ * approvals cannot be replayed across transactions or networks.
+ *
+ * @example
+ * ```ts
+ * const binding: CosignApprovalBinding = {
+ *   transactionHash: "abc123...",
+ *   network: "testnet",
+ * };
+ * ```
+ */
+export type { CosignApprovalBinding } from "./security.js";
