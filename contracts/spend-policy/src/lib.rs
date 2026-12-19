@@ -79,6 +79,10 @@ impl SpendPolicyContract {
     /// key may call this. Immediate increases are rejected: a limit may only
     /// be set for the first time or lowered, so raises must go through the
     /// timelocked [`Self::schedule_limit`] path.
+    ///
+    /// Emits a `limit_set` event on the `spend_policy` topic with data
+    /// `(asset, account, old_limit, new_limit)`, where `old_limit` is `0`
+    /// when no limit was previously configured.
     pub fn set_limit(
         env: Env,
         asset: Address,
@@ -90,14 +94,24 @@ impl SpendPolicyContract {
         if limit < 0 {
             return Err(Error::InvalidAmount);
         }
-        let key = DataKey::Limit(asset, account);
+        let key = DataKey::Limit(asset.clone(), account.clone());
         let current: Option<i128> = env.storage().persistent().get(&key);
+        let old_limit = current.unwrap_or(0);
         if let Some(current) = current {
             if limit > current {
                 return Err(Error::LimitIncreaseRejected);
             }
         }
         env.storage().persistent().set(&key, &limit);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "spend_policy"),
+            Symbol::new(&env, "limit_set"),
+            &account,
+            (asset, old_limit, limit),
+        );
+
         Ok(())
     }
 
@@ -110,6 +124,10 @@ impl SpendPolicyContract {
     }
 
     /// Schedule a limit change that takes effect 24 hours from now.
+    ///
+    /// Emits a `limit_sched` event on the `spend_policy` topic with data
+    /// `(asset, account, old_limit, new_limit, effective_time)`, where
+    /// `old_limit` is the currently active limit (or `0` if none).
     pub fn schedule_limit(
         env: Env,
         asset: Address,
@@ -121,6 +139,7 @@ impl SpendPolicyContract {
         if limit < 0 {
             return Err(Error::InvalidAmount);
         }
+        let old_limit = Self::get_limit(env.clone(), asset.clone(), account.clone());
         let effective_time = env.ledger().timestamp() + LIMIT_CHANGE_DELAY;
         let pending = PendingLimit {
             limit,
@@ -128,7 +147,16 @@ impl SpendPolicyContract {
         };
         env.storage()
             .persistent()
-            .set(&DataKey::Pending(asset, account), &pending);
+            .set(&DataKey::Pending(asset.clone(), account.clone()), &pending);
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "spend_policy"),
+            Symbol::new(&env, "limit_sched"),
+            &account,
+            (asset, old_limit, limit, effective_time),
+        );
+
         Ok(())
     }
 
@@ -144,6 +172,10 @@ impl SpendPolicyContract {
     }
 
     /// Apply a scheduled limit change once its 24-hour delay has elapsed.
+    ///
+    /// Emits a `limit_applied` event on the `spend_policy` topic with data
+    /// `(asset, account, old_limit, new_limit)`, where `old_limit` is the
+    /// limit that was active before the change was applied.
     pub fn apply_pending_limit(
         env: Env,
         asset: Address,
@@ -152,19 +184,30 @@ impl SpendPolicyContract {
         let pending: PendingLimit = env
             .storage()
             .persistent()
-            .get(&DataKey::Pending(asset, account))
+            .get(&DataKey::Pending(asset.clone(), account.clone()))
             .ok_or(Error::NoPendingLimit)?;
 
         if env.ledger().timestamp() < pending.effective_time {
             return Err(Error::TimelockNotExpired);
         }
 
+        let old_limit = Self::get_limit(env.clone(), asset.clone(), account.clone());
+
         env.storage()
             .persistent()
-            .set(&DataKey::Limit(asset, account), &pending.limit);
+            .set(&DataKey::Limit(asset.clone(), account.clone()), &pending.limit);
         env.storage()
             .persistent()
-            .remove(&DataKey::Pending(asset, account));
+            .remove(&DataKey::Pending(asset.clone(), account.clone()));
+
+        event_schema::publish(
+            &env,
+            Symbol::new(&env, "spend_policy"),
+            Symbol::new(&env, "limit_applied"),
+            &account,
+            (asset, old_limit, pending.limit),
+        );
+
         Ok(pending.limit)
     }
 

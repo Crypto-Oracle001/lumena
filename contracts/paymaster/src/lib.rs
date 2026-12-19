@@ -32,6 +32,10 @@ pub enum PaymasterError {
     FeeExceedsMax = 6,
     /// A spend limit was set to a negative value.
     InvalidLimit = 7,
+    /// An arithmetic operation overflowed the i128 range.
+    Overflow = 8,
+    /// An arithmetic operation underflowed the i128 range.
+    Underflow = 9,
 }
 
 /// Semantic version of this contract, kept in sync with `Cargo.toml`.
@@ -128,7 +132,9 @@ impl Paymaster {
 
         let key = DataKey::Deposit(sponsor.clone(), token.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let updated = current + amount;
+        let updated = current
+            .checked_add(amount)
+            .ok_or(PaymasterError::Overflow)?;
         env.storage().persistent().set(&key, &updated);
 
         Ok(updated)
@@ -164,16 +170,19 @@ impl Paymaster {
             .get(&DataKey::SpendLimit(user.clone(), token.clone()))
             .unwrap_or(0);
 
-        if limit > 0 && spent + max_fee > limit {
+        let new_spent = spent
+            .checked_add(max_fee)
+            .ok_or(PaymasterError::Overflow)?;
+        if limit > 0 && new_spent > limit {
             return Err(PaymasterError::SpendLimitExceeded);
         }
 
-        env.storage()
-            .persistent()
-            .set(&deposit_key, &(balance - max_fee));
-        env.storage()
-            .persistent()
-            .set(&spent_key, &(spent + max_fee));
+        let new_balance = balance
+            .checked_sub(max_fee)
+            .ok_or(PaymasterError::Underflow)?;
+
+        env.storage().persistent().set(&deposit_key, &new_balance);
+        env.storage().persistent().set(&spent_key, &new_spent);
 
         event_schema::publish(
             &env,
