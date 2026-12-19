@@ -22,6 +22,14 @@ import type {
   TransactionStatus,
   TransactionTrackingResult,
   TrackTransactionOpts,
+  PolicyDryRunRequest,
+  PolicyDryRunResult,
+  PolicyVersion,
+  PolicyVersionListResult,
+  PolicyEvaluationRequest,
+  PolicyEvaluationResult,
+  PolicyChangePreviewRequest,
+  PolicyChangePreviewResult,
 } from "@lumen/types";
 
 export { TESTNET, PUBLIC, FUTURENET, LOCAL, resolveNetwork };
@@ -532,6 +540,72 @@ export class LumenClient {
   }
 
   /**
+   * Runs a policy dry-run against the server without persisting any state.
+   *
+   * Calls `POST /policy/dry-run` with the supplied request and returns the
+   * structured per-rule decisions. Throws if the server rejects the request
+   * (e.g. invalid input or unauthorized caller).
+   */
+  async dryRunPolicy(request: PolicyDryRunRequest): Promise<PolicyDryRunResult> {
+    return this.request<PolicyDryRunResult>("POST", "/policy/dry-run", request);
+  }
+
+  /**
+   * Lists the immutable policy versions known to the server.
+   *
+   * Calls `GET /policy/versions`.
+   */
+  async listPolicyVersions(): Promise<PolicyVersionListResult> {
+    return this.request<PolicyVersionListResult>("GET", "/policy/versions");
+  }
+
+  /**
+   * Fetches a single immutable policy version snapshot by id.
+   *
+   * Calls `GET /policy/versions/:versionId`.
+   */
+  async getPolicyVersion(versionId: string): Promise<PolicyVersion> {
+    if (typeof versionId !== "string" || versionId.trim() === "") {
+      throw new Error("Invalid policy version id: expected a non-empty string.");
+    }
+    return this.request<PolicyVersion>(
+      "GET",
+      `/policy/versions/${encodeURIComponent(versionId)}`,
+    );
+  }
+
+  /**
+   * Evaluates a request against a specific immutable policy version snapshot.
+   *
+   * Calls `POST /policy/versions/:versionId/evaluate`.
+   */
+  async evaluatePolicyVersion(
+    versionId: string,
+    request: PolicyEvaluationRequest,
+  ): Promise<PolicyEvaluationResult> {
+    if (typeof versionId !== "string" || versionId.trim() === "") {
+      throw new Error("Invalid policy version id: expected a non-empty string.");
+    }
+    return this.request<PolicyEvaluationResult>(
+      "POST",
+      `/policy/versions/${encodeURIComponent(versionId)}/evaluate`,
+      request,
+    );
+  }
+
+  /**
+   * Previews a proposed policy change and returns an impact summary without
+   * applying it.
+   *
+   * Calls `POST /policy/preview`.
+   */
+  async previewPolicyChange(
+    request: PolicyChangePreviewRequest,
+  ): Promise<PolicyChangePreviewResult> {
+    return this.request<PolicyChangePreviewResult>("POST", "/policy/preview", request);
+  }
+
+  /**
    * Submits a signed transaction and tracks it from pending to a final state.
    *
    * Behavior:
@@ -613,4 +687,39 @@ export async function submitAndTrackTransaction(
   opts?: TrackTransactionOpts,
 ): Promise<TransactionTrackingResult> {
   return client.submitAndTrackTransaction(signedXdr, opts);
+}
+
+export async function dryRunPolicy(
+  client: LumenClient,
+  request: PolicyDryRunRequest,
+): Promise<PolicyDryRunResult> {
+  return client.dryRunPolicy(request);
+}
+
+export async function listPolicyVersions(
+  client: LumenClient,
+): Promise<PolicyVersionListResult> {
+  return client.listPolicyVersions();
+}
+
+export async function getPolicyVersion(
+  client: LumenClient,
+  versionId: string,
+): Promise<PolicyVersion> {
+  return client.getPolicyVersion(versionId);
+}
+
+export async function evaluatePolicyVersion(
+  client: LumenClient,
+  versionId: string,
+  request: PolicyEvaluationRequest,
+): Promise<PolicyEvaluationResult> {
+  return client.evaluatePolicyVersion(versionId, request);
+}
+
+export async function previewPolicyChange(
+  client: LumenClient,
+  request: PolicyChangePreviewRequest,
+): Promise<PolicyChangePreviewResult> {
+  return client.previewPolicyChange(request);
 }

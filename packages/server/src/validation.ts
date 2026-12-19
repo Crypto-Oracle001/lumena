@@ -197,6 +197,133 @@ export type CosignAuthEntryRequest = z.infer<typeof CosignAuthEntryRequestSchema
 export type FeeBumpRequest = z.infer<typeof FeeBumpRequestSchema>;
 export type PolicyRequest = z.infer<typeof PolicyRequestSchema>;
 
+/**
+ * Schema for POST /policies/dry-run — evaluate a proposed policy against a
+ * sample transaction without persisting anything (#642).
+ *
+ * - `policy`: the proposed policy definition (same shape as `PolicyRequestSchema`).
+ * - `transaction`: the sample transaction to evaluate the policy against.
+ *   `xdr` is required; `walletAddress` is optional and defaults to the policy's
+ *   `walletId` when omitted.
+ * - `includeRuleDecisions`: optional boolean (default true) controlling whether
+ *   per-rule decisions are included in the response.
+ */
+export const PolicyDryRunRequestSchema = z.object({
+  policy: PolicyRequestSchema,
+  transaction: z.object({
+    xdr: z.string().min(1, "transaction.xdr is required"),
+    walletAddress: z
+      .string()
+      .refine((val) => StrKey.isValidEd25519PublicKey(val), {
+        message: "transaction.walletAddress must be a valid Stellar public key",
+      })
+      .optional(),
+    ip: z.string().min(1, "transaction.ip must not be empty").optional(),
+    country: z.string().min(1, "transaction.country must not be empty").optional(),
+  }),
+  includeRuleDecisions: z.boolean().optional(),
+});
+
+export type PolicyDryRunRequest = z.infer<typeof PolicyDryRunRequestSchema>;
+
+/**
+ * Maximum length of a policy version identifier (e.g. "v1", "2024-01-01T00:00:00Z").
+ */
+export const POLICY_VERSION_MAX_LENGTH = 64;
+
+/**
+ * Policy version identifier: non-empty, bounded, and restricted to a safe
+ * character set so it can be used in URLs and storage keys.
+ */
+export const PolicyVersionSchema = z
+  .string()
+  .min(1, "version is required")
+  .max(POLICY_VERSION_MAX_LENGTH, `version must be at most ${POLICY_VERSION_MAX_LENGTH} characters`)
+  .regex(
+    /^[a-zA-Z0-9._:-]+$/,
+    "version may only contain letters, digits, '.', '_', ':' and '-'",
+  );
+
+export type PolicyVersion = z.infer<typeof PolicyVersionSchema>;
+
+/**
+ * Schema for policy version path params (e.g. GET /policies/:id/versions/:version).
+ */
+export const PolicyVersionParamsSchema = z.object({
+  id: z.string().min(1, "id is required"),
+  version: PolicyVersionSchema,
+});
+
+export type PolicyVersionParams = z.infer<typeof PolicyVersionParamsSchema>;
+
+/**
+ * Schema for GET /policies/:id/versions — optional result limit.
+ */
+export const POLICY_VERSIONS_DEFAULT_LIMIT = 50;
+export const POLICY_VERSIONS_MAX_LIMIT = 200;
+
+export const PolicyVersionsQuerySchema = z.object({
+  limit: z
+    .union([z.string(), z.number()])
+    .transform((val) => (typeof val === "string" ? Number(val) : val))
+    .refine((val) => Number.isInteger(val) && val > 0, {
+      message: "limit must be a positive integer",
+    })
+    .refine((val) => val <= POLICY_VERSIONS_MAX_LIMIT, {
+      message: `limit must be at most ${POLICY_VERSIONS_MAX_LIMIT}`,
+    })
+    .optional(),
+});
+
+export type PolicyVersionsQuery = z.infer<typeof PolicyVersionsQuerySchema>;
+
+/**
+ * Schema for POST /policies/:id/preview — preview the impact of a proposed
+ * policy change without persisting it (#644).
+ *
+ * - `proposedPolicy`: the proposed policy definition. Must be a valid policy
+ *   (same validation as `PolicyRequestSchema`).
+ * - `sampleTransactions`: optional list of sample transactions used to compute
+ *   the impact summary. Bounded to keep previews cheap.
+ * - `includeRuleDecisions`: optional boolean (default true).
+ */
+export const POLICY_PREVIEW_MAX_SAMPLE_TRANSACTIONS = 25;
+
+export const PolicyPreviewRequestSchema = z.object({
+  proposedPolicy: PolicyRequestSchema,
+  sampleTransactions: z
+    .array(
+      z.object({
+        xdr: z.string().min(1, "sample transaction xdr is required"),
+        walletAddress: z
+          .string()
+          .refine((val) => StrKey.isValidEd25519PublicKey(val), {
+            message: "sample transaction walletAddress must be a valid Stellar public key",
+          })
+          .optional(),
+        ip: z.string().min(1, "sample transaction ip must not be empty").optional(),
+        country: z.string().min(1, "sample transaction country must not be empty").optional(),
+      }),
+    )
+    .max(
+      POLICY_PREVIEW_MAX_SAMPLE_TRANSACTIONS,
+      `sampleTransactions may contain at most ${POLICY_PREVIEW_MAX_SAMPLE_TRANSACTIONS} entries`,
+    )
+    .optional(),
+  includeRuleDecisions: z.boolean().optional(),
+});
+
+export type PolicyPreviewRequest = z.infer<typeof PolicyPreviewRequestSchema>;
+
+/**
+ * Schema for policy id path params (e.g. GET /policies/:id).
+ */
+export const PolicyIdParamsSchema = z.object({
+  id: z.string().min(1, "id is required"),
+});
+
+export type PolicyIdParams = z.infer<typeof PolicyIdParamsSchema>;
+
 export const WebhookRequestSchema = z.object({
   id: z.string().optional(),
   url: z.string().url("url must be a valid URL"),

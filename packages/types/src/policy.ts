@@ -561,6 +561,15 @@ export interface PolicyVersion {
   approvedAt?: Date;
   /** Author (user or service) that approved the version, if approved (#655). */
   approvedBy?: string;
+  /**
+   * Deterministic content hash of the version's rules (#643).
+   *
+   * Used to verify that an immutable evaluation snapshot matches the version
+   * it claims to represent.
+   */
+  contentHash?: string;
+  /** ISO-8601 timestamp at which the snapshot was created (#643). */
+  snapshotAt?: string;
 }
 
 /**
@@ -637,6 +646,28 @@ export interface PolicyImportValidationResult {
 }
 
 /**
+ * Structured decision produced for a single rule during evaluation (#642).
+ *
+ * Unlike {@link DryRunRuleResult}, a decision carries the rule discriminator
+ * and index so consumers can correlate decisions back to the policy without
+ * re-inspecting the rule object.
+ */
+export interface PolicyRuleDecision {
+  /** Zero-based index of the rule within the evaluated rule set. */
+  index: number;
+  /** Rule discriminator (e.g. `"spend_limit"`). */
+  ruleType: PolicyRule["type"];
+  /** Whether the rule passed. */
+  passed: boolean;
+  /** Stable machine-readable reason code; present only when `passed` is `false`. */
+  reasonCode?: PolicyReasonCode;
+  /** Human-readable explanation of the outcome. */
+  reason?: string;
+  /** Optional structured details (e.g. observed vs. allowed values). */
+  details?: Record<string, unknown>;
+}
+
+/**
  * Result of a single rule evaluation during a dry run (#499).
  */
 export interface DryRunRuleResult {
@@ -652,6 +683,12 @@ export interface DryRunRuleResult {
    * Omitted when the rule passed; present when the rule failed.
    */
   reasonCode?: PolicyReasonCode;
+  /** Zero-based index of the rule within the evaluated rule set (#642). */
+  index?: number;
+  /** Rule discriminator, mirroring `rule.type` (#642). */
+  ruleType?: PolicyRule["type"];
+  /** Optional structured details about the outcome (#642). */
+  details?: Record<string, unknown>;
 }
 
 /**
@@ -681,6 +718,119 @@ export interface DryRunEvaluationResult {
   reasonCode?: PolicyReasonCode;
   /** Per-rule evaluation results, including matched rules. */
   results: DryRunRuleResult[];
+  /** Structured per-rule decisions (#642). */
+  decisions?: PolicyRuleDecision[];
+  /** Policy version used for the evaluation, when known (#643). */
+  policyVersion?: number;
+  /** Content hash of the evaluated policy snapshot, when known (#643). */
+  policyHash?: string;
+  /** Whether the evaluation was performed in dry-run mode (#642). */
+  dryRun?: boolean;
+}
+
+/**
+ * Request payload for a policy dry-run evaluation (#642).
+ *
+ * @example
+ * ```ts
+ * const request: PolicyDryRunRequest = {
+ *   walletId: "wallet_abc",
+ *   transaction: { destination: "GABC...", amount: "10", asset: "XLM" },
+ * };
+ * ```
+ */
+export interface PolicyDryRunRequest {
+  /** Wallet whose policy should be evaluated. */
+  walletId: string;
+  /** Transaction-like input to evaluate against the policy. */
+  transaction: Record<string, unknown>;
+  /** Optional explicit policy version to evaluate against (#643). */
+  policyVersion?: number;
+  /** Optional evaluation timestamp (ISO-8601); defaults to now. */
+  evaluatedAt?: string;
+}
+
+/**
+ * Response payload for a policy dry-run evaluation (#642).
+ */
+export interface PolicyDryRunResponse {
+  /** Structured evaluation result. */
+  result: DryRunEvaluationResult;
+  /** Policy version used for the evaluation, when known (#643). */
+  policyVersion?: number;
+  /** Content hash of the evaluated policy snapshot, when known (#643). */
+  policyHash?: string;
+  /** ISO-8601 timestamp at which the dry run was evaluated. */
+  evaluatedAt?: string;
+}
+
+/**
+ * Immutable snapshot of a policy used for evaluation (#643).
+ *
+ * Snapshots are content-addressed: `contentHash` is a deterministic hash of
+ * the canonicalised policy content and must not change for a given version.
+ */
+export interface PolicyEvaluationSnapshot {
+  /** Identifier of the policy the snapshot was taken from. */
+  policyId: string;
+  /** Version number captured by the snapshot. */
+  version: number;
+  /** Deterministic content hash of the snapshot. */
+  contentHash: string;
+  /** Rules captured in the snapshot. */
+  rules: PolicyRule[];
+  /** ISO-8601 timestamp at which the snapshot was created. */
+  createdAt: string;
+}
+
+/**
+ * Impact summary for a single rule when previewing a policy change (#644).
+ */
+export interface PolicyRuleImpact {
+  /** Rule discriminator. */
+  ruleType: PolicyRule["type"];
+  /** Kind of change applied to the rule. */
+  change: "added" | "removed" | "modified" | "unchanged";
+  /** Human-readable description of the impact. */
+  description?: string;
+}
+
+/**
+ * Preview of a proposed policy change and its impact (#644).
+ *
+ * @example
+ * ```ts
+ * const preview: PolicyChangePreview = {
+ *   walletId: "wallet_abc",
+ *   currentVersion: 1,
+ *   proposedVersion: 2,
+ *   changes: [{ ruleType: "max_operations", change: "modified" }],
+ *   impact: { added: 0, removed: 0, modified: 1, unchanged: 0 },
+ * };
+ * ```
+ */
+export interface PolicyChangePreview {
+  /** Wallet the change applies to. */
+  walletId: string;
+  /** Version of the currently active policy, if any. */
+  currentVersion?: number;
+  /** Version the proposed policy would receive, if any. */
+  proposedVersion?: number;
+  /** Per-rule change summary. */
+  changes: PolicyRuleImpact[];
+  /** Aggregate counts of rule changes. */
+  impact: {
+    added: number;
+    removed: number;
+    modified: number;
+    unchanged: number;
+  };
+  /** Whether the proposed policy is valid and may be applied. */
+  valid?: boolean;
+  /** Stable reason code when the proposed policy is invalid. */
+  reasonCode?: PolicyReasonCode;
+  /** Human-readable explanation when the proposed policy is invalid. */
+  reason?: string;
 }
 
 /**
@@ -766,6 +916,14 @@ export const POLICY_REASON_CODES = {
   UNKNOWN_RULE_TYPE: "UNKNOWN_RULE_TYPE",
   /** Evaluation failed due to an unexpected error. */
   EVALUATION_ERROR: "EVALUATION_ERROR",
+  /** Requested policy version does not exist (#643). */
+  POLICY_VERSION_NOT_FOUND: "POLICY_VERSION_NOT_FOUND",
+  /** Policy snapshot content hash does not match the stored version (#643). */
+  POLICY_SNAPSHOT_MISMATCH: "POLICY_SNAPSHOT_MISMATCH",
+  /** Dry-run request input is malformed or invalid (#642). */
+  MALFORMED_DRY_RUN_REQUEST: "MALFORMED_DRY_RUN_REQUEST",
+  /** Policy change preview input is malformed or invalid (#644). */
+  MALFORMED_CHANGE_PREVIEW: "MALFORMED_CHANGE_PREVIEW",
 } as const;
 
 /**
@@ -815,4 +973,8 @@ export const POLICY_REASON_CODE_DESCRIPTIONS: Record<PolicyReasonCode, string> =
   MALFORMED_OPTIONS: "Evaluation options are malformed or invalid.",
   UNKNOWN_RULE_TYPE: "A policy rule has an unknown or unsupported type.",
   EVALUATION_ERROR: "Policy evaluation failed due to an unexpected error.",
+  POLICY_VERSION_NOT_FOUND: "The requested policy version does not exist.",
+  POLICY_SNAPSHOT_MISMATCH: "Policy snapshot content hash does not match the stored version.",
+  MALFORMED_DRY_RUN_REQUEST: "The dry-run request is malformed or invalid.",
+  MALFORMED_CHANGE_PREVIEW: "The policy change preview input is malformed or invalid.",
 };

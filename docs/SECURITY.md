@@ -111,6 +111,22 @@ Run `pnpm audit` regularly and update dependencies promptly when security adviso
 
 **Caveat:** JavaScript runtimes cannot guarantee memory zeroisation. The garbage collector may copy buffers, strings are immutable and cannot be overwritten, and the engine may retain copies in registers, caches, or heap snapshots. Best-effort zeroisation narrows the exposure window but does not eliminate it — treat process memory as potentially recoverable and prefer hardware-backed signers (`AwsKmsSigner`, `GcpKmsSigner`, `VaultSigner`) for keys protecting real funds.
 
+### 8. Share SEP-10 Consumed-Challenge State Across Instances
+
+SEP-10 challenges are single-use: once a challenge has been verified, its identifier must be rejected if replayed. By default the consumed-challenge set is held in process memory, which is only safe when a single server instance handles all authentication traffic. When running multiple instances behind a load balancer, a challenge consumed by one instance would still be accepted by another, allowing replay.
+
+Configure a shared store so all instances observe the same consumed-challenge state:
+
+- Set `SEP10_CHALLENGE_STORE=redis` (or pass `sep10ChallengeStore: 'redis'` in `ServerOpts`) to use the Redis-backed store.
+- Set `REDIS_URL` (or pass `redisUrl` in `ServerOpts`) to point at the shared Redis instance. All instances must use the same Redis database.
+- The default `memory` store remains the backwards-compatible default for single-instance deployments.
+
+**TTL behaviour:** Each consumed challenge is written with a TTL equal to the challenge's remaining validity window plus a clock-skew margin, so entries expire automatically and the store does not grow without bound. A challenge whose TTL has elapsed is no longer valid anyway, so expiry never re-enables a replay.
+
+**Clock-skew margin:** Instances may have slightly different clocks. The TTL is extended by a configurable skew margin (`SEP10_CHALLENGE_TTL_SKEW_MS`, default 60 seconds) so that an entry is never evicted before every instance considers the challenge expired. Do not set this to zero in multi-instance deployments.
+
+**Failure semantics (fail-closed):** If the shared store is unreachable or returns an error while checking or recording a consumed challenge, verification **fails closed** — the challenge is rejected and the request returns an error rather than being treated as unused. This prevents an outage of the shared store from silently disabling replay protection. Ensure Redis is monitored and highly available, and size its eviction policy so consumed-challenge keys are not evicted early (use `noeviction` or a policy that does not evict volatile keys under memory pressure).
+
 ---
 
 ## Disclosure Policy

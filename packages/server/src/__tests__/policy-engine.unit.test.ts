@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { PolicyEngine } from "../policy/engine.js";
+import { PolicyEngine, evaluatePolicyWithTrace } from "../policy/engine.js";
+import { previewPolicyChange } from "../policy/diff.js";
 import {
   createAllowlistPolicy,
   createBlocklistPolicy,
@@ -1010,5 +1011,221 @@ describe("PolicyEngine destination memo requirements (#652)", () => {
     expect(() =>
       createAllowlistPolicy(walletId, ["GDEST"], { requireMemo: true, memoPattern: "([a-z" }),
     ).toThrow(/INVALID_MEMO_CONFIG/);
+  });
+});
+
+describe("evaluatePolicyWithTrace (pure dry-run decisions)", () => {
+  const walletId = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+  const paymentTx = (destination: string, amount = "10") =>
+    ({
+      operations: [{ type: "payment", destination, amount, asset: "native" }],
+    }) as unknown as Transaction;
+
+  it("returns structured per-rule decisions in rule order", () => {
+    const policy = {
+      walletId,
+      rules: [
+        ...createBlocklistPolicy(walletId, ["GBLOCKED"]).rules,
+        ...createMaxOperationsPolicy(walletId, 5).rules,
+      ],
+    } as never;
+
+    const result = evaluatePolicyWithTrace({
+      policy,
+      transaction: paymentTx("GOTHER"),
+    });
+
+    expect(result.approved).toBe(true);
+    expect(result.decisions).toHaveLength(2);
+    expect(result.decisions.map((decision) => decision.ruleType)).toEqual([
+      "blocklist",
+      "max_operations",
+    ]);
+    for (const decision of result.decisions) {
+      expect(decision.outcome).toBe("allow");
+      expect(typeof decision.ruleId).toBe("string");
+      expect(decision.ruleId.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("records a deny decision with a reason and stops evaluating later rules", () => {
+    const policy = {
+      walletId,
+      rules: [
+        ...createBlocklistPolicy(walletId, ["GBLOCKED"]).rules,
+        ...createMaxOperationsPolicy(walletId, 5).rules,
+      ],
+    } as never;
+
+    const result = evaluatePolicyWithTrace({
+      policy,
+      transaction: paymentTx("GBLOCKED"),
+    });
+
+    expect(result.approved).toBe(false);
+    expect(result.decisions).toHaveLength(1);
+    expect(result.decisions[0]?.outcome).toBe("deny");
+    expect(result.decisions[0]?.reason).toContain("GBLOCKED is on the blocklist");
+  });
+
+  it("reports no-match when the wallet has no policy", () => {
+    const result = evaluatePolicyWithTrace({
+      policy: undefined,
+      transaction: paymentTx("GOTHER"),
+    });
+
+    expect(result.approved).toBe(true);
+    expect(result.decisions).toEqual([]);
+    expect(result.matched).toBe(false);
+  });
+
+  it("honours deny-by-default when no policy matches", () => {
+    const result = evaluatePolicyWithTrace({
+      policy: undefined,
+      transaction: paymentTx("GOTHER"),
+      defaultPolicy: "deny",
+    });
+
+    expect(result.approved).toBe(false);
+    expect(result.decisions).toEqual([]);
+    expect(result.matched).toBe(false);
+  });
+
+  it("does not mutate engine state (spend and velocity counters)", () => {
+    const policy = createSpendLimitPolicy(walletId, "native", "60", "100");
+    const tx = paymentTx("GDEST", "50");
+
+    const first = evaluatePolicyWithTrace({ policy, transaction: tx });
+    const second = evaluatePolicyWithTrace({ policy, transaction: tx });
+    const third = evaluatePolicyWithTrace({ policy, transaction: tx });
+
+    expect(first.approved).toBe(true);
+    expect(second.approved).toBe(true);
+    expect(third.approved).toBe(true);
+  });
+
+  it("rejects evaluation outside the policy activation window", () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const result = evaluatePolicyWithTrace({
+      policy: { walletId, rules: [], activeFrom: now + 1_000 } as never,
+      transaction: paymentTx("GOTHER"),
+    });
+
+    expect(result.approved).toBe(false);
+    expect(result.decisions[0]?.outcome).toBe("deny");
+    expect(result.decisions[0]?.reason).toContain("POLICY_NOT_YET_ACTIVE");
+
+    vi.restoreAllMocks();
+  });
+});
+
+describe("previewPolicyChange (policy diff and impact summary)", () => {
+  const walletId = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+  it("reports no changes when the proposed policy is identical", () => {
+    const current = createBlocklistPolicy(walletId, ["GBLOCKED"]);
+    const preview = previewPolicyChange({ current, proposed: current });
+
+    expect(preview.changed).toBe(false);
+    expect(preview.added).toEqual([]);
+    expect(preview.removed).toEqual([]);
+    expect(preview.modified).toEqual([]);
+    expect(preview.impact.summary).toContain("No changes");
+  });
+
+  it("reports added rules", () => {
+    const current = createBlocklistPolicy(walletId, ["GBLOCKED"]);
+    const proposed = {
+      walletId,
+      rules: [...current.rules, ...createMaxOperationsPolicy(walletId, 3).rules],
+    } as never;
+
+    const preview = previewPolicyChange({ current, proposed });
+
+    expect(preview.changed).toBe(true);
+    expect(preview.added.map((rule) => rule.type)).toEqual(["max_operations"]);
+    expect(preview.removed).toEqual([]);
+    expect(preview.modified).toEqual([]);
+  });
+
+  it("reports removed rules", () => {
+    const current = {
+      walletId,
+      rules: [
+        ...createBlocklistPolicy(walletId, ["GBLOCKED"]).rules,
+        ...createMaxOperationsPolicy(walletId, 3).rules,
+      ],
+    } as never;
+    const proposed = createBlocklistPolicy(walletId, ["GBLOCKED"]);
+
+    const preview = previewPolicyChange({ current, proposed });
+
+    expect(preview.changed).toBe(true);
+    expect(preview.removed.map((rule) => rule.type)).toEqual(["max_operations"]);
+    expect(preview.added).toEqual([]);
+  });
+
+  it("reports modified rules of the same type", () => {
+    const current = createBlocklistPolicy(walletId, ["GBLOCKED"]);
+    const proposed = createBlocklistPolicy(walletId, ["GBLOCKED", "GOTHERBLOCKED"]);
+
+    const preview = previewPolicyChange({ current, proposed });
+
+    expect(preview.changed).toBe(true);
+    expect(preview.modified).toHaveLength(1);
+    expect(preview.modified[0]?.type).toBe("blocklist");
+    expect(preview.added).toEqual([]);
+    expect(preview.removed).toEqual([]);
+  });
+
+  it("treats a missing current policy as all additions", () => {
+    const proposed = createBlocklistPolicy(walletId, ["GBLOCKED"]);
+    const preview = previewPolicyChange({ current: undefined, proposed });
+
+    expect(preview.changed).toBe(true);
+    expect(preview.added).toHaveLength(1);
+    expect(preview.removed).toEqual([]);
+  });
+
+  it("treats a missing proposed policy as all removals", () => {
+    const current = createBlocklistPolicy(walletId, ["GBLOCKED"]);
+    const preview = previewPolicyChange({ current, proposed: undefined });
+
+    expect(preview.changed).toBe(true);
+    expect(preview.removed).toHaveLength(1);
+    expect(preview.added).toEqual([]);
+  });
+
+  it("rejects invalid proposed policies", () => {
+    const current = createBlocklistPolicy(walletId, ["GBLOCKED"]);
+
+    expect(() =>
+      previewPolicyChange({
+        current,
+        proposed: { walletId, rules: [{ type: "unknown_rule" }] } as never,
+      }),
+    ).toThrow();
+
+    expect(() =>
+      previewPolicyChange({
+        current,
+        proposed: { walletId, rules: "not-an-array" } as never,
+      }),
+    ).toThrow();
+  });
+
+  it("handles empty rule lists on both sides", () => {
+    const preview = previewPolicyChange({
+      current: { walletId, rules: [] } as never,
+      proposed: { walletId, rules: [] } as never,
+    });
+
+    expect(preview.changed).toBe(false);
+    expect(preview.added).toEqual([]);
+    expect(preview.removed).toEqual([]);
+    expect(preview.modified).toEqual([]);
   });
 });

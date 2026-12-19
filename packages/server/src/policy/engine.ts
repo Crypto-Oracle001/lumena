@@ -113,8 +113,312 @@ export interface EvaluateWithAuditResult extends EvaluateResult {
   trace: PolicyTrace;
 }
 
+/**
+ * A single per-rule decision produced by the pure trace evaluator.
+ */
+export interface PolicyRuleDecision {
+  /** Stable identifier for the rule: `${type}:${index}`. */
+  ruleId: string;
+  /** Rule type. */
+  type: PolicyRule["type"];
+  /** True when the rule's condition matched the request. */
+  matched: boolean;
+  /** Effect of the rule on the overall decision. */
+  effect: "allow" | "deny" | "neutral";
+  /** Human-readable reason when the rule rejected the request. */
+  reason?: string;
+  /** Stable machine-readable reason code when the rule rejected the request. */
+  reasonCode?: PolicyReasonCode;
+}
+
+/**
+ * Result of the pure policy trace evaluator.
+ */
+export interface PolicyTraceEvaluationResult {
+  approved: boolean;
+  /** Identifier of the rule that determined the decision, when applicable. */
+  matchedRuleId?: string;
+  reason?: string;
+  reasonCode?: PolicyReasonCode;
+  /** Ordered list of per-rule decisions. */
+  decisions: PolicyRuleDecision[];
+}
+
+/**
+ * Input accepted by the pure trace evaluator and diff/impact helpers.
+ */
+export interface PolicyTraceInput {
+  walletAddress: string;
+  transaction: Transaction;
+  /** Optional clock override (epoch milliseconds). */
+  now?: number;
+}
+
+/**
+ * A single rule-level change between two policies.
+ */
+export interface PolicyRuleChange {
+  ruleId: string;
+  type: PolicyRule["type"];
+  before?: PolicyRule;
+  after?: PolicyRule;
+}
+
+/**
+ * Structured diff between an active policy snapshot and a proposed policy.
+ */
+export interface PolicyDiff {
+  added: PolicyRuleChange[];
+  removed: PolicyRuleChange[];
+  modified: PolicyRuleChange[];
+  unchanged: PolicyRuleChange[];
+}
+
+/**
+ * A single sample request whose decision flipped between policies.
+ */
+export interface PolicyDecisionFlip {
+  label?: string;
+  before: PolicyTraceEvaluationResult;
+  after: PolicyTraceEvaluationResult;
+}
+
+/**
+ * Structured impact summary of a proposed policy change.
+ */
+export interface PolicyImpactSummary {
+  totalSamples: number;
+  flipped: number;
+  approvedBefore: number;
+  approvedAfter: number;
+  flips: PolicyDecisionFlip[];
+}
+
+/**
+ * Result of comparing an active policy with a proposed policy.
+ */
+export interface PolicyPreviewResult {
+  diff: PolicyDiff;
+  impact: PolicyImpactSummary;
+}
+
 const DEFAULT_MAX_TRACE_ENTRIES = 50;
 const REDACTED_AMOUNT = "[redacted]";
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => stableStringify(v)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`)
+    .join(",")}}`;
+}
+
+function rulesEqual(a: PolicyRule, b: PolicyRule): boolean {
+  return stableStringify(a) === stableStringify(b);
+}
+
+/**
+ * Pure, side-effect-free evaluation of a policy against a request.
+ *
+ * Unlike `PolicyEngine.evaluate`, this function never mutates tracking state,
+ * performs no signing, and makes no network calls. It is shared by the
+ * dry-run endpoint and the policy change preview.
+ */
+export function evaluatePolicyWithTrace(
+  input: PolicyTraceInput,
+  policy: Policy | null,
+  options: { defaultPolicy?: "allow" | "deny" } = {},
+): PolicyTraceEvaluationResult {
+  const defaultPolicy = options.defaultPolicy ?? "allow";
+  const decisions: PolicyRuleDecision[] = [];
+
+  if (!policy) {
+    const approved = defaultPolicy === "allow";
+    return {
+      approved,
+      reason: approved ? undefined : `No policy found for wallet ${input.walletAddress}`,
+      reasonCode: approved ? undefined : "NO_POLICY",
+      decisions,
+    };
+  }
+
+  if (!Array.isArray(policy.rules)) {
+    return {
+      approved: false,
+      reason: "Policy has malformed rules",
+      reasonCode: "MALFORMED_POLICY",
+      decisions,
+    };
+  }
+
+  const now = typeof input.now === "number" && Number.isFinite(input.now)
+    ? input.now
+    : Date.now();
+
+  const window = policy as unknown as PolicyWindow;
+  if (typeof window.activationAt === "number" && Number.isFinite(window.activationAt)) {
+    if (now < window.activationAt) {
+      return {
+        approved: false,
+        reason: `Policy is not active until ${new Date(window.activationAt).toISOString()}`,
+        reasonCode: "POLICY_NOT_ACTIVE",
+        decisions,
+      };
+    }
+  }
+  if (typeof window.expiresAt === "number" && Number.isFinite(window.expiresAt)) {
+    if (now >= window.expiresAt) {
+      return {
+        approved: false,
+        reason: `Policy expired at ${new Date(window.expiresAt).toISOString()}`,
+        reasonCode: "POLICY_EXPIRED",
+        decisions,
+      };
+    }
+  }
+
+  // A stateless engine instance is used purely to reuse rule evaluation logic.
+  // No tracking state is ever written because only non-recording helpers run.
+  const evaluator = new PolicyEngine({ defaultPolicy, now: () => now });
+  const evalOpts: EvaluateOpts = {
+    walletAddress: input.walletAddress,
+    transaction: input.transaction,
+    now: () => now,
+  };
+
+  let firstFailure: { ruleId: string; reason?: string; reasonCode?: PolicyReasonCode } | undefined;
+
+  for (let index = 0; index < policy.rules.length; index++) {
+    const rule = policy.rules[index];
+    const ruleType = typeof rule?.type === "string" ? rule.type : "unknown";
+    const ruleId = `${ruleType}:${index}`;
+    const result = evaluator.evaluateRuleDryRun(rule, evalOpts);
+
+    if (result.approved) {
+      decisions.push({ ruleId, type: ruleType as PolicyRule["type"], matched: false, effect: "neutral" });
+    } else {
+      decisions.push({
+        ruleId,
+        type: ruleType as PolicyRule["type"],
+        matched: true,
+        effect: "deny",
+        reason: result.reason,
+        reasonCode: result.reasonCode,
+      });
+      if (firstFailure === undefined) {
+        firstFailure = { ruleId, reason: result.reason, reasonCode: result.reasonCode };
+      }
+    }
+  }
+
+  if (firstFailure) {
+    return {
+      approved: false,
+      matchedRuleId: firstFailure.ruleId,
+      reason: firstFailure.reason,
+      reasonCode: firstFailure.reasonCode,
+      decisions,
+    };
+  }
+
+  return { approved: true, decisions };
+}
+
+/**
+ * Pure diff between an active policy snapshot and a proposed policy.
+ *
+ * Rules are matched by `type` (the same precedence semantics used by policy
+ * inheritance). No state is mutated and no network calls are made.
+ */
+export function diffPolicies(
+  active: Policy | null,
+  proposed: Policy | null,
+): PolicyDiff {
+  const activeRules = active && Array.isArray(active.rules) ? active.rules : [];
+  const proposedRules = proposed && Array.isArray(proposed.rules) ? proposed.rules : [];
+
+  const activeByType = new Map<string, PolicyRule>();
+  activeRules.forEach((rule, index) => {
+    if (rule && typeof rule.type === "string") {
+      activeByType.set(rule.type, rule);
+    }
+    void index;
+  });
+
+  const proposedByType = new Map<string, PolicyRule>();
+  proposedRules.forEach((rule) => {
+    if (rule && typeof rule.type === "string") {
+      proposedByType.set(rule.type, rule);
+    }
+  });
+
+  const added: PolicyRuleChange[] = [];
+  const removed: PolicyRuleChange[] = [];
+  const modified: PolicyRuleChange[] = [];
+  const unchanged: PolicyRuleChange[] = [];
+
+  for (const [type, after] of proposedByType.entries()) {
+    const before = activeByType.get(type);
+    if (!before) {
+      added.push({ ruleId: type, type: after.type, after });
+    } else if (rulesEqual(before, after)) {
+      unchanged.push({ ruleId: type, type: after.type, before, after });
+    } else {
+      modified.push({ ruleId: type, type: after.type, before, after });
+    }
+  }
+
+  for (const [type, before] of activeByType.entries()) {
+    if (!proposedByType.has(type)) {
+      removed.push({ ruleId: type, type: before.type, before });
+    }
+  }
+
+  return { added, removed, modified, unchanged };
+}
+
+/**
+ * Pure preview of a proposed policy change: computes the rule diff and a
+ * structured impact summary over the supplied sample requests.
+ */
+export function previewPolicyChange(
+  active: Policy | null,
+  proposed: Policy | null,
+  samples: Array<{ label?: string; input: PolicyTraceInput }>,
+  options: { defaultPolicy?: "allow" | "deny" } = {},
+): PolicyPreviewResult {
+  const diff = diffPolicies(active, proposed);
+  const flips: PolicyDecisionFlip[] = [];
+  let approvedBefore = 0;
+  let approvedAfter = 0;
+
+  for (const sample of samples) {
+    const before = evaluatePolicyWithTrace(sample.input, active, options);
+    const after = evaluatePolicyWithTrace(sample.input, proposed, options);
+    if (before.approved) approvedBefore++;
+    if (after.approved) approvedAfter++;
+    if (before.approved !== after.approved) {
+      flips.push({ label: sample.label, before, after });
+    }
+  }
+
+  return {
+    diff,
+    impact: {
+      totalSamples: samples.length,
+      flipped: flips.length,
+      approvedBefore,
+      approvedAfter,
+      flips,
+    },
+  };
+}
 
 export interface PolicyEngineOptions {
   defaultPolicy?: "allow" | "deny";
@@ -688,7 +992,31 @@ export class PolicyEngine {
         return { ...windowResult, results: [] };
       }
 
-      return this.evaluateWithDetails(opts);
+      // Reuse the pure trace evaluator so dry-run and preview share semantics.
+      const trace = evaluatePolicyWithTrace(
+        {
+          walletAddress: opts.walletAddress,
+          transaction: opts.transaction,
+          now: this.getNow(opts),
+        },
+        policy,
+        { defaultPolicy: this.defaultPolicy },
+      );
+
+      const results: RuleEvaluationResult[] = trace.decisions.map((decision, index) => ({
+        index,
+        type: decision.type,
+        approved: decision.effect !== "deny",
+        reason: decision.reason,
+        reasonCode: decision.reasonCode,
+      }));
+
+      return {
+        approved: trace.approved,
+        reason: trace.reason,
+        reasonCode: trace.reasonCode,
+        results,
+      };
     } catch (err) {
       return {
         approved: false,
@@ -1025,8 +1353,11 @@ export class PolicyEngine {
   /**
    * Evaluate a single rule without mutating tracking state, returning the
    * result plus any remaining allowance information.
+   *
+   * Exposed as an internal helper so the pure `evaluatePolicyWithTrace`
+   * function can reuse rule evaluation logic without duplicating it.
    */
-  private evaluateRuleDryRun(
+  evaluateRuleDryRun(
     rule: PolicyRule,
     opts: EvaluateOpts,
   ): {

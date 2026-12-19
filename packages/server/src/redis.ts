@@ -145,3 +145,66 @@ export function createRedisClient(config: RedisConfig): Redis {
   const options = buildRedisOptions(config);
   return config.url !== undefined ? new Redis(config.url, options) : new Redis(options);
 }
+
+/**
+ * Minimal store contract used by the SEP-10 consumed-challenge tracker.
+ *
+ * Implementations MUST be atomic: `setIfAbsent` returns `true` only when the
+ * key did not previously exist, and `false` when it already existed. Any
+ * connection or command failure MUST reject so callers can fail closed.
+ */
+export interface ChallengeReplayStore {
+  /** Atomically record `key` if absent, expiring after `ttlSeconds`. */
+  setIfAbsent(key: string, ttlSeconds: number): Promise<boolean>;
+  /** Release underlying resources. Safe to call more than once. */
+  close(): Promise<void>;
+}
+
+/**
+ * Redis-backed {@link ChallengeReplayStore}.
+ *
+ * Keys are written through the client's configured `keyPrefix`, so the store
+ * shares the same namespace as every other Redis key in the process.
+ */
+export class RedisChallengeReplayStore implements ChallengeReplayStore {
+  private readonly client: Redis;
+  private closed = false;
+
+  constructor(client: Redis) {
+    this.client = client;
+  }
+
+  async setIfAbsent(key: string, ttlSeconds: number): Promise<boolean> {
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
+      throw new Error(`ttlSeconds must be a positive number, got ${String(ttlSeconds)}`);
+    }
+    const ttlMs = Math.ceil(ttlSeconds * 1000);
+    // ioredis applies `keyPrefix` automatically; SET NX PX is atomic.
+    const result = await this.client.set(key, "1", "PX", ttlMs, "NX");
+    return result === "OK";
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      await this.client.quit();
+    } catch {
+      this.client.disconnect();
+    }
+  }
+}
+
+/**
+ * Create a Redis client suitable for the SEP-10 consumed-challenge store.
+ *
+ * Reuses {@link createRedisClient} so key prefixing, TLS and ACL credentials
+ * are applied consistently. Returns `undefined` when no Redis URL is
+ * configured, allowing callers to fall back to an in-process store.
+ */
+export function createChallengeReplayStore(
+  config: RedisConfig,
+): RedisChallengeReplayStore | undefined {
+  if (config.url === undefined) return undefined;
+  return new RedisChallengeReplayStore(createRedisClient(config));
+}

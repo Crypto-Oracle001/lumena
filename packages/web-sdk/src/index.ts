@@ -1,7 +1,19 @@
 export { LumenClient, createSessionKey } from "./client.js";
 export { LumenApiError, LumenTimeoutError } from "./errors.js";
 export { subscribe, LumenWebSocketClient } from "./websocket.js";
-export type { KeypairWalletResult, LumenClientOpts, SessionKeyInfo } from "./client.js";
+export type {
+  KeypairWalletResult,
+  LumenClientOpts,
+  SessionKeyInfo,
+  PolicyDryRunOpts,
+  PolicyDryRunResult,
+  PolicyRuleDecision,
+  PolicyVersion,
+  PolicyEvaluationSnapshot,
+  PolicyChangePreviewOpts,
+  PolicyChangePreviewResult,
+  PolicyImpactSummary,
+} from "./client.js";
 export {
   trackTransaction,
   waitForTransaction,

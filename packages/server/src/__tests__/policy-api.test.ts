@@ -677,4 +677,548 @@ describe("Policy API", () => {
     });
     expect(malformedMemoResponse.status).toBe(400);
   });
+
+  describe("policy dry-run endpoint", () => {
+    const createPolicy = async (rules: unknown[]) => {
+      const walletId = Keypair.random().publicKey();
+      const response = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({ walletId, rules }),
+      });
+      expect(response.status).toBe(201);
+      const policy = await response.json();
+      return { walletId, policy };
+    };
+
+    it("returns structured rule decisions for an allowed dry-run", async () => {
+      const { walletId, policy } = await createPolicy([
+        { type: "max_operations", maxOperations: 5 },
+      ]);
+
+      const response = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: authHeaders("operator"),
+        body: JSON.stringify({ xdr: "AAAAAgAAAAB-dry-run-allow-xdr" }),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+
+      expect(body.decision).toBe("allow");
+      expect(Array.isArray(body.ruleDecisions)).toBe(true);
+      expect(body.ruleDecisions.length).toBeGreaterThan(0);
+      for (const ruleDecision of body.ruleDecisions) {
+        expect(ruleDecision).toHaveProperty("ruleType");
+        expect(ruleDecision).toHaveProperty("outcome");
+        expect(["allow", "deny", "no_match"]).toContain(ruleDecision.outcome);
+      }
+      expect(body.policyVersion).toBe(policy.version);
+      expect(body.dryRun).toBe(true);
+    });
+
+    it("returns structured rule decisions for a denied dry-run", async () => {
+      const { walletId } = await createPolicy([
+        { type: "max_operations", maxOperations: 0 },
+      ]);
+
+      const response = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: authHeaders("operator"),
+        body: JSON.stringify({ xdr: "AAAAAgAAAAB-dry-run-deny-xdr" }),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+
+      expect(body.decision).toBe("deny");
+      expect(Array.isArray(body.ruleDecisions)).toBe(true);
+      const denied = body.ruleDecisions.filter(
+        (d: { outcome: string }) => d.outcome === "deny",
+      );
+      expect(denied.length).toBeGreaterThan(0);
+    });
+
+    it("reports no-match rule decisions when no rule applies", async () => {
+      const { walletId } = await createPolicy([
+        { type: "destination_memo", required: true, allowedValues: ["only-this"] },
+      ]);
+
+      const response = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: authHeaders("operator"),
+        body: JSON.stringify({ xdr: "AAAAAgAAAAB-dry-run-nomatch-xdr" }),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+
+      expect(Array.isArray(body.ruleDecisions)).toBe(true);
+      expect(
+        body.ruleDecisions.some(
+          (d: { outcome: string }) => d.outcome === "no_match",
+        ),
+      ).toBe(true);
+    });
+
+    it("preserves rule ordering in dry-run decisions", async () => {
+      const { walletId } = await createPolicy([
+        { type: "max_operations", maxOperations: 5 },
+        { type: "velocity_limit", maxAmount: "100", windowSeconds: 3600 },
+        { type: "destination_memo", required: false, maxLength: 64 },
+      ]);
+
+      const response = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: authHeaders("operator"),
+        body: JSON.stringify({ xdr: "AAAAAgAAAAB-dry-run-order-xdr" }),
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+
+      expect(body.ruleDecisions.map((d: { ruleType: string }) => d.ruleType)).toEqual([
+        "max_operations",
+        "velocity_limit",
+        "destination_memo",
+      ]);
+    });
+
+    it("does not mutate policy state or velocity records during dry-run", async () => {
+      const { walletId, policy } = await createPolicy([
+        { type: "velocity_limit", maxAmount: "100", windowSeconds: 3600 },
+      ]);
+
+      const response = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: authHeaders("operator"),
+        body: JSON.stringify({ xdr: "AAAAAgAAAAB-dry-run-nomutate-xdr" }),
+      });
+      expect(response.status).toBe(200);
+
+      const policyAfter = await fetch(`${baseUrl}/policy/${walletId}`, {
+        headers: authHeaders("admin"),
+      });
+      expect(policyAfter.status).toBe(200);
+      const policyAfterBody = await policyAfter.json();
+      expect(policyAfterBody.version).toBe(policy.version);
+      expect(policyAfterBody.rules).toEqual(policy.rules);
+
+      const velocityRecords = await fetch(
+        `${baseUrl}/policy/${walletId}/velocity`,
+        { headers: authHeaders("admin") },
+      );
+      if (velocityRecords.status === 200) {
+        const body = await velocityRecords.json();
+        const records = Array.isArray(body) ? body : body.records ?? [];
+        expect(records).toHaveLength(0);
+      }
+    });
+
+    it("rejects invalid dry-run input and missing policies", async () => {
+      const { walletId } = await createPolicy([
+        { type: "max_operations", maxOperations: 2 },
+      ]);
+
+      const missingXdr = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: authHeaders("operator"),
+        body: JSON.stringify({}),
+      });
+      expect(missingXdr.status).toBe(400);
+
+      const emptyXdr = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: authHeaders("operator"),
+        body: JSON.stringify({ xdr: "" }),
+      });
+      expect(emptyXdr.status).toBe(400);
+
+      const missingPolicy = await fetch(
+        `${baseUrl}/policy/${Keypair.random().publicKey()}/dry-run`,
+        {
+          method: "POST",
+          headers: authHeaders("operator"),
+          body: JSON.stringify({ xdr: "AAAAAgAAAAB-dry-run-missing-xdr" }),
+        },
+      );
+      expect(missingPolicy.status).toBe(404);
+    });
+
+    it("requires authentication for dry-run", async () => {
+      const { walletId } = await createPolicy([
+        { type: "max_operations", maxOperations: 2 },
+      ]);
+
+      const response = await fetch(`${baseUrl}/policy/${walletId}/dry-run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ xdr: "AAAAAgAAAAB-dry-run-unauth-xdr" }),
+      });
+      expect(response.status).toBe(401);
+    });
+  });
+
+  describe("policy versioning and immutable snapshots", () => {
+    it("lists versions and fetches a specific version snapshot", async () => {
+      const walletId = Keypair.random().publicKey();
+      const v1Rules = [{ type: "max_operations", maxOperations: 2 }];
+      const v2Rules = [{ type: "max_operations", maxOperations: 5 }];
+
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({ walletId, rules: v1Rules }),
+      });
+      expect(createResponse.status).toBe(201);
+      const createdPolicy = await createResponse.json();
+
+      const updateResponse = await fetch(`${baseUrl}/policy/${walletId}`, {
+        method: "PUT",
+        headers: { ...authHeaders("admin"), "If-Match": "1" },
+        body: JSON.stringify({ walletId, rules: v2Rules }),
+      });
+      expect(updateResponse.status).toBe(200);
+
+      const versionsResponse = await fetch(
+        `${baseUrl}/policy/${createdPolicy.id}/versions`,
+        { headers: authHeaders("admin") },
+      );
+      expect(versionsResponse.status).toBe(200);
+      const versionsBody = await versionsResponse.json();
+      const versions = Array.isArray(versionsBody)
+        ? versionsBody
+        : versionsBody.versions ?? [];
+      expect(versions.map((v: { version: number }) => v.version)).toEqual([1, 2]);
+
+      const v1Response = await fetch(
+        `${baseUrl}/policy/${createdPolicy.id}/versions/1`,
+        { headers: authHeaders("admin") },
+      );
+      expect(v1Response.status).toBe(200);
+      const v1Snapshot = await v1Response.json();
+      expect(v1Snapshot.version).toBe(1);
+      expect(v1Snapshot.rules).toEqual(v1Rules);
+
+      const v2Response = await fetch(
+        `${baseUrl}/policy/${createdPolicy.id}/versions/2`,
+        { headers: authHeaders("admin") },
+      );
+      expect(v2Response.status).toBe(200);
+      const v2Snapshot = await v2Response.json();
+      expect(v2Snapshot.version).toBe(2);
+      expect(v2Snapshot.rules).toEqual(v2Rules);
+    });
+
+    it("keeps historical snapshots immutable after subsequent updates", async () => {
+      const walletId = Keypair.random().publicKey();
+      const v1Rules = [{ type: "max_operations", maxOperations: 2 }];
+      const v2Rules = [{ type: "max_operations", maxOperations: 5 }];
+      const v3Rules = [{ type: "max_operations", maxOperations: 9 }];
+
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({ walletId, rules: v1Rules }),
+      });
+      expect(createResponse.status).toBe(201);
+      const createdPolicy = await createResponse.json();
+
+      const update2 = await fetch(`${baseUrl}/policy/${walletId}`, {
+        method: "PUT",
+        headers: { ...authHeaders("admin"), "If-Match": "1" },
+        body: JSON.stringify({ walletId, rules: v2Rules }),
+      });
+      expect(update2.status).toBe(200);
+
+      const update3 = await fetch(`${baseUrl}/policy/${walletId}`, {
+        method: "PUT",
+        headers: { ...authHeaders("admin"), "If-Match": "2" },
+        body: JSON.stringify({ walletId, rules: v3Rules }),
+      });
+      expect(update3.status).toBe(200);
+
+      const v1Response = await fetch(
+        `${baseUrl}/policy/${createdPolicy.id}/versions/1`,
+        { headers: authHeaders("admin") },
+      );
+      expect(v1Response.status).toBe(200);
+      const v1Snapshot = await v1Response.json();
+      expect(v1Snapshot.rules).toEqual(v1Rules);
+
+      const v2Response = await fetch(
+        `${baseUrl}/policy/${createdPolicy.id}/versions/2`,
+        { headers: authHeaders("admin") },
+      );
+      expect(v2Response.status).toBe(200);
+      const v2Snapshot = await v2Response.json();
+      expect(v2Snapshot.rules).toEqual(v2Rules);
+    });
+
+    it("returns 404 for unknown policy or version snapshots", async () => {
+      const walletId = Keypair.random().publicKey();
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({
+          walletId,
+          rules: [{ type: "max_operations", maxOperations: 2 }],
+        }),
+      });
+      expect(createResponse.status).toBe(201);
+      const createdPolicy = await createResponse.json();
+
+      const missingVersion = await fetch(
+        `${baseUrl}/policy/${createdPolicy.id}/versions/99`,
+        { headers: authHeaders("admin") },
+      );
+      expect(missingVersion.status).toBe(404);
+
+      const missingPolicy = await fetch(
+        `${baseUrl}/policy/does-not-exist/versions/1`,
+        { headers: authHeaders("admin") },
+      );
+      expect(missingPolicy.status).toBe(404);
+    });
+
+    it("evaluates against a specific historical version", async () => {
+      const walletId = Keypair.random().publicKey();
+      const v1Rules = [{ type: "max_operations", maxOperations: 0 }];
+      const v2Rules = [{ type: "max_operations", maxOperations: 5 }];
+
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({ walletId, rules: v1Rules }),
+      });
+      expect(createResponse.status).toBe(201);
+      const createdPolicy = await createResponse.json();
+
+      const updateResponse = await fetch(`${baseUrl}/policy/${walletId}`, {
+        method: "PUT",
+        headers: { ...authHeaders("admin"), "If-Match": "1" },
+        body: JSON.stringify({ walletId, rules: v2Rules }),
+      });
+      expect(updateResponse.status).toBe(200);
+
+      const xdr = "AAAAAgAAAAB-historical-eval-xdr";
+      const v1Eval = await fetch(
+        `${baseUrl}/policy/${walletId}/evaluate?version=1`,
+        {
+          method: "POST",
+          headers: authHeaders("operator"),
+          body: JSON.stringify({ xdr }),
+        },
+      );
+      expect(v1Eval.status).toBe(200);
+      const v1Body = await v1Eval.json();
+      expect(v1Body.decision).toBe("deny");
+
+      const v2Eval = await fetch(
+        `${baseUrl}/policy/${walletId}/evaluate?version=2`,
+        {
+          method: "POST",
+          headers: authHeaders("operator"),
+          body: JSON.stringify({ xdr }),
+        },
+      );
+      expect(v2Eval.status).toBe(200);
+      const v2Body = await v2Eval.json();
+      expect(v2Body.decision).toBe("allow");
+
+      const missingVersionEval = await fetch(
+        `${baseUrl}/policy/${walletId}/evaluate?version=99`,
+        {
+          method: "POST",
+          headers: authHeaders("operator"),
+          body: JSON.stringify({ xdr }),
+        },
+      );
+      expect(missingVersionEval.status).toBe(404);
+    });
+
+    it("increments versions on each change and rejects concurrent updates", async () => {
+      const walletId = Keypair.random().publicKey();
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({
+          walletId,
+          rules: [{ type: "max_operations", maxOperations: 2 }],
+        }),
+      });
+      expect(createResponse.status).toBe(201);
+      const createdPolicy = await createResponse.json();
+      expect(createdPolicy.version).toBe(1);
+
+      const update2 = await fetch(`${baseUrl}/policy/${walletId}`, {
+        method: "PUT",
+        headers: { ...authHeaders("admin"), "If-Match": "1" },
+        body: JSON.stringify({
+          walletId,
+          rules: [{ type: "max_operations", maxOperations: 3 }],
+        }),
+      });
+      expect(update2.status).toBe(200);
+      expect(update2.headers.get("etag")).toBe("2");
+
+      const update3 = await fetch(`${baseUrl}/policy/${walletId}`, {
+        method: "PUT",
+        headers: { ...authHeaders("admin"), "If-Match": "2" },
+        body: JSON.stringify({
+          walletId,
+          rules: [{ type: "max_operations", maxOperations: 4 }],
+        }),
+      });
+      expect(update3.status).toBe(200);
+      expect(update3.headers.get("etag")).toBe("3");
+
+      const staleUpdate = await fetch(`${baseUrl}/policy/${walletId}`, {
+        method: "PUT",
+        headers: { ...authHeaders("admin"), "If-Match": "2" },
+        body: JSON.stringify({
+          walletId,
+          rules: [{ type: "max_operations", maxOperations: 5 }],
+        }),
+      });
+      expect(staleUpdate.status).toBe(412);
+    });
+  });
+
+  describe("policy change preview and impact summary", () => {
+    it("previews a change and reports an impact summary", async () => {
+      const walletId = Keypair.random().publicKey();
+      const currentRules = [{ type: "max_operations", maxOperations: 2 }];
+      const proposedRules = [{ type: "max_operations", maxOperations: 5 }];
+
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({ walletId, rules: currentRules }),
+      });
+      expect(createResponse.status).toBe(201);
+      const createdPolicy = await createResponse.json();
+
+      const previewResponse = await fetch(
+        `${baseUrl}/policy/${walletId}/preview`,
+        {
+          method: "POST",
+          headers: authHeaders("admin"),
+          body: JSON.stringify({ rules: proposedRules }),
+        },
+      );
+      expect(previewResponse.status).toBe(200);
+      const preview = await previewResponse.json();
+
+      expect(preview).toHaveProperty("impact");
+      expect(preview.impact).toHaveProperty("summary");
+      expect(preview.impact).toHaveProperty("addedRules");
+      expect(preview.impact).toHaveProperty("removedRules");
+      expect(preview.impact).toHaveProperty("changedRules");
+      expect(Array.isArray(preview.impact.changedRules)).toBe(true);
+      expect(preview.impact.changedRules.length).toBeGreaterThan(0);
+
+      const policyAfter = await fetch(`${baseUrl}/policy/${walletId}`, {
+        headers: authHeaders("admin"),
+      });
+      expect(policyAfter.status).toBe(200);
+      const policyAfterBody = await policyAfter.json();
+      expect(policyAfterBody.version).toBe(createdPolicy.version);
+      expect(policyAfterBody.rules).toEqual(currentRules);
+    });
+
+    it("reports added and removed rules in the impact summary", async () => {
+      const walletId = Keypair.random().publicKey();
+      const currentRules = [
+        { type: "max_operations", maxOperations: 2 },
+        { type: "velocity_limit", maxAmount: "100", windowSeconds: 3600 },
+      ];
+      const proposedRules = [
+        { type: "max_operations", maxOperations: 2 },
+        { type: "destination_memo", required: true, maxLength: 64 },
+      ];
+
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({ walletId, rules: currentRules }),
+      });
+      expect(createResponse.status).toBe(201);
+
+      const previewResponse = await fetch(
+        `${baseUrl}/policy/${walletId}/preview`,
+        {
+          method: "POST",
+          headers: authHeaders("admin"),
+          body: JSON.stringify({ rules: proposedRules }),
+        },
+      );
+      expect(previewResponse.status).toBe(200);
+      const preview = await previewResponse.json();
+
+      expect(preview.impact.addedRules).toEqual(
+        expect.arrayContaining(["destination_memo"]),
+      );
+      expect(preview.impact.removedRules).toEqual(
+        expect.arrayContaining(["velocity_limit"]),
+      );
+    });
+
+    it("rejects invalid preview input and missing policies", async () => {
+      const walletId = Keypair.random().publicKey();
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({
+          walletId,
+          rules: [{ type: "max_operations", maxOperations: 2 }],
+        }),
+      });
+      expect(createResponse.status).toBe(201);
+
+      const invalidRules = await fetch(`${baseUrl}/policy/${walletId}/preview`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({ rules: [{ type: "not_a_real_rule" }] }),
+      });
+      expect(invalidRules.status).toBe(400);
+
+      const missingRules = await fetch(`${baseUrl}/policy/${walletId}/preview`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({}),
+      });
+      expect(missingRules.status).toBe(400);
+
+      const missingPolicy = await fetch(
+        `${baseUrl}/policy/${Keypair.random().publicKey()}/preview`,
+        {
+          method: "POST",
+          headers: authHeaders("admin"),
+          body: JSON.stringify({
+            rules: [{ type: "max_operations", maxOperations: 2 }],
+          }),
+        },
+      );
+      expect(missingPolicy.status).toBe(404);
+    });
+
+    it("requires admin or operator role for preview", async () => {
+      const walletId = Keypair.random().publicKey();
+      const createResponse = await fetch(`${baseUrl}/policy`, {
+        method: "POST",
+        headers: authHeaders("admin"),
+        body: JSON.stringify({
+          walletId,
+          rules: [{ type: "max_operations", maxOperations: 2 }],
+        }),
+      });
+      expect(createResponse.status).toBe(201);
+
+      const auditorPreview = await fetch(`${baseUrl}/policy/${walletId}/preview`, {
+        method: "POST",
+        headers: authHeaders("auditor"),
+        body: JSON.stringify({
+          rules: [{ type: "max_operations", maxOperations: 3 }],
+        }),
+      });
+      expect(auditorPreview.status).toBe(403);
+    });
+  });
 });

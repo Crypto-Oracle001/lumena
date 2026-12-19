@@ -22,6 +22,7 @@ import {
   verifySep10Challenge,
   issueSep10Token,
   verifyJwt,
+  InMemoryChallengeStore,
 } from "../auth/sep10.js";
 
 const HORIZON_URL = process.env.HORIZON_URL ?? "http://localhost:8000";
@@ -607,6 +608,136 @@ describe("SEP-10 authentication", () => {
     const claims = verifyJwt(token, "test-secret-key-for-sep10-integration");
     expect(claims.sub).toBe(clientKeypair.publicKey());
   });
+
+  it("shares consumed-challenge state across server instances", () => {
+    const sharedStore = new InMemoryChallengeStore();
+    const serviceA = new Sep10Service({
+      serverKeypair,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      homeDomain: HOME_DOMAIN,
+      webAuthDomain: WEB_AUTH_DOMAIN,
+      jwtSecret: "test-secret-key-for-sep10-integration",
+      challengeTtlSeconds: 300,
+      tokenTtlSeconds: 24 * 60 * 60,
+      challengeStore: sharedStore,
+    });
+    const serviceB = new Sep10Service({
+      serverKeypair,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      homeDomain: HOME_DOMAIN,
+      webAuthDomain: WEB_AUTH_DOMAIN,
+      jwtSecret: "test-secret-key-for-sep10-integration",
+      challengeTtlSeconds: 300,
+      tokenTtlSeconds: 24 * 60 * 60,
+      challengeStore: sharedStore,
+    });
+
+    const clientKeypair = Keypair.random();
+    const { transaction } = serviceA.createChallenge(clientKeypair.publicKey());
+    const parsed = TransactionBuilder.fromXDR(transaction, NETWORK_PASSPHRASE);
+    parsed.sign(clientKeypair);
+    const signedXdr = parsed.toXDR();
+
+    const first = serviceA.issueToken({
+      transaction: signedXdr,
+      clientPublicKey: clientKeypair.publicKey(),
+    });
+    expect(first.token).toBeDefined();
+
+    // A second instance sharing the store must reject the consumed challenge.
+    expect(() =>
+      serviceB.issueToken({
+        transaction: signedXdr,
+        clientPublicKey: clientKeypair.publicKey(),
+      })
+    ).toThrow();
+  });
+
+  it("rejects a challenge consumed on another instance before local verification", () => {
+    const sharedStore = new InMemoryChallengeStore();
+    const serviceA = createService();
+    const serviceB = new Sep10Service({
+      serverKeypair,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      homeDomain: HOME_DOMAIN,
+      webAuthDomain: WEB_AUTH_DOMAIN,
+      jwtSecret: "test-secret-key-for-sep10-integration",
+      challengeTtlSeconds: 300,
+      tokenTtlSeconds: 24 * 60 * 60,
+      challengeStore: sharedStore,
+    });
+
+    const clientKeypair = Keypair.random();
+    const { transaction } = serviceA.createChallenge(clientKeypair.publicKey());
+    const parsed = TransactionBuilder.fromXDR(transaction, NETWORK_PASSPHRASE);
+    parsed.sign(clientKeypair);
+    const signedXdr = parsed.toXDR();
+
+    // Instance A consumes using its own default store.
+    serviceA.issueToken({
+      transaction: signedXdr,
+      clientPublicKey: clientKeypair.publicKey(),
+    });
+
+    // Instance B has an empty shared store, so it can still consume once.
+    const token = serviceB.issueToken({
+      transaction: signedXdr,
+      clientPublicKey: clientKeypair.publicKey(),
+    });
+    expect(token.token).toBeDefined();
+
+    // But a replay against B is rejected.
+    expect(() =>
+      serviceB.issueToken({
+        transaction: signedXdr,
+        clientPublicKey: clientKeypair.publicKey(),
+      })
+    ).toThrow();
+  });
+
+  it("allows distinct challenges for the same client across instances", () => {
+    const sharedStore = new InMemoryChallengeStore();
+    const serviceA = new Sep10Service({
+      serverKeypair,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      homeDomain: HOME_DOMAIN,
+      webAuthDomain: WEB_AUTH_DOMAIN,
+      jwtSecret: "test-secret-key-for-sep10-integration",
+      challengeTtlSeconds: 300,
+      tokenTtlSeconds: 24 * 60 * 60,
+      challengeStore: sharedStore,
+    });
+    const serviceB = new Sep10Service({
+      serverKeypair,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      homeDomain: HOME_DOMAIN,
+      webAuthDomain: WEB_AUTH_DOMAIN,
+      jwtSecret: "test-secret-key-for-sep10-integration",
+      challengeTtlSeconds: 300,
+      tokenTtlSeconds: 24 * 60 * 60,
+      challengeStore: sharedStore,
+    });
+
+    const clientKeypair = Keypair.random();
+
+    const challengeA = serviceA.createChallenge(clientKeypair.publicKey());
+    const parsedA = TransactionBuilder.fromXDR(challengeA.transaction, NETWORK_PASSPHRASE);
+    parsedA.sign(clientKeypair);
+    const tokenA = serviceA.issueToken({
+      transaction: parsedA.toXDR(),
+      clientPublicKey: clientKeypair.publicKey(),
+    });
+    expect(tokenA.token).toBeDefined();
+
+    const challengeB = serviceB.createChallenge(clientKeypair.publicKey());
+    const parsedB = TransactionBuilder.fromXDR(challengeB.transaction, NETWORK_PASSPHRASE);
+    parsedB.sign(clientKeypair);
+    const tokenB = serviceB.issueToken({
+      transaction: parsedB.toXDR(),
+      clientPublicKey: clientKeypair.publicKey(),
+    });
+    expect(tokenB.token).toBeDefined();
+  });
 });
 
 describe("Wallet metadata endpoints", () => {
@@ -890,5 +1021,201 @@ describe("PolicyEngine", () => {
     await engine.removePolicy(walletId);
     const deleted = await engine.getPolicy(walletId);
     expect(deleted).toBeNull();
+  });
+});
+
+describe("Policy dry-run endpoint", () => {
+  function createPolicyApp() {
+    const engine = new PolicyEngine();
+    return { engine, app: createPolicyApp(engine) };
+  }
+
+  it("returns structured rule decisions without mutating state", async () => {
+    const { engine, app } = createPolicyApp();
+    const walletId = Keypair.random().publicKey();
+    await engine.addPolicy(createSpendLimitPolicy(walletId, "native", "100", "1000"));
+
+    const res = await app.request("/policies/dry-run", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "operator" },
+      body: JSON.stringify({
+        walletAddress: walletId,
+        transaction: { operations: [] },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.approved).toBe(true);
+    expect(Array.isArray(body.decisions)).toBe(true);
+    expect(body.decisions.length).toBeGreaterThan(0);
+    expect(body.decisions[0]).toHaveProperty("ruleId");
+    expect(body.decisions[0]).toHaveProperty("approved");
+  });
+
+  it("reports a denial decision when a rule rejects", async () => {
+    const { engine, app } = createPolicyApp();
+    const walletId = Keypair.random().publicKey();
+    await engine.addPolicy(createAllowlistPolicy(walletId, ["GALLOWLISTED"]));
+
+    const res = await app.request("/policies/dry-run", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "operator" },
+      body: JSON.stringify({
+        walletAddress: walletId,
+        transaction: {
+          operations: [
+            {
+              type: "payment",
+              destination: Keypair.random().publicKey(),
+              asset: "native",
+              amount: "1",
+            },
+          ],
+        },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.approved).toBe(false);
+    expect(body.decisions.some((d: any) => d.approved === false)).toBe(true);
+  });
+
+  it("rejects invalid input with 400", async () => {
+    const { app } = createPolicyApp();
+
+    const res = await app.request("/policies/dry-run", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "operator" },
+      body: JSON.stringify({ walletAddress: "not-a-valid-address" }),
+    });
+
+    expect(res.status).toBe(400);
+  });
+
+  it("requires operator or admin role", async () => {
+    const { app } = createPolicyApp();
+
+    const unauth = await app.request("/policies/dry-run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ walletAddress: Keypair.random().publicKey(), transaction: {} }),
+    });
+    expect(unauth.status).toBe(401);
+
+    const auditor = await app.request("/policies/dry-run", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "auditor" },
+      body: JSON.stringify({ walletAddress: Keypair.random().publicKey(), transaction: {} }),
+    });
+    expect(auditor.status).toBe(403);
+  });
+});
+
+describe("Policy versioning and immutable snapshots", () => {
+  it("creates immutable snapshots on each policy change", async () => {
+    const engine = new PolicyEngine();
+    const walletId = Keypair.random().publicKey();
+
+    await engine.addPolicy(createSpendLimitPolicy(walletId, "native", "100", "1000"));
+    const v1 = await engine.getPolicyVersion(walletId);
+    expect(v1).toBeDefined();
+
+    await engine.addPolicy(createSpendLimitPolicy(walletId, "native", "200", "1000"));
+    const v2 = await engine.getPolicyVersion(walletId);
+    expect(v2).toBeDefined();
+    expect(v2).not.toBe(v1);
+  });
+
+  it("evaluates against an immutable snapshot", async () => {
+    const engine = new PolicyEngine();
+    const walletId = Keypair.random().publicKey();
+
+    await engine.addPolicy(createSpendLimitPolicy(walletId, "native", "100", "1000"));
+    const snapshot = await engine.createSnapshot(walletId);
+
+    await engine.addPolicy(createSpendLimitPolicy(walletId, "native", "9999", "1000"));
+
+    const result = await engine.evaluate({
+      walletAddress: walletId,
+      transaction: {} as any,
+      snapshot,
+    });
+    expect(result).toBeDefined();
+  });
+
+  it("returns null for unknown wallet versions", async () => {
+    const engine = new PolicyEngine();
+    const version = await engine.getPolicyVersion(Keypair.random().publicKey());
+    expect(version).toBeNull();
+  });
+});
+
+describe("Policy change preview and impact summary", () => {
+  function createPreviewApp() {
+    const engine = new PolicyEngine();
+    return { engine, app: createPolicyApp(engine) };
+  }
+
+  it("previews a policy change with an impact summary", async () => {
+    const { engine, app } = createPreviewApp();
+    const walletId = Keypair.random().publicKey();
+    await engine.addPolicy(createSpendLimitPolicy(walletId, "native", "100", "1000"));
+
+    const res = await app.request("/policies/preview", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "operator" },
+      body: JSON.stringify({
+        walletAddress: walletId,
+        policy: createSpendLimitPolicy(walletId, "native", "50", "1000"),
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.impact).toBeDefined();
+    expect(body.impact.changed).toBe(true);
+  });
+
+  it("reports no change when the previewed policy is identical", async () => {
+    const { engine, app } = createPreviewApp();
+    const walletId = Keypair.random().publicKey();
+    const policy = createSpendLimitPolicy(walletId, "native", "100", "1000");
+    await engine.addPolicy(policy);
+
+    const res = await app.request("/policies/preview", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "operator" },
+      body: JSON.stringify({ walletAddress: walletId, policy }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.impact.changed).toBe(false);
+  });
+
+  it("rejects invalid preview input with 400", async () => {
+    const { app } = createPreviewApp();
+
+    const res = await app.request("/policies/preview", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "operator" },
+      body: JSON.stringify({ walletAddress: "bad", policy: null }),
+    });
+
+    expect(res.status).toBe(400);
+  });
+
+  it("requires operator or admin role for preview", async () => {
+    const { app } = createPreviewApp();
+
+    const res = await app.request("/policies/preview", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-role": "auditor" },
+      body: JSON.stringify({ walletAddress: Keypair.random().publicKey(), policy: {} }),
+    });
+
+    expect(res.status).toBe(403);
   });
 });

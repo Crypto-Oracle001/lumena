@@ -402,6 +402,409 @@ export const openApiSpec = {
         },
       },
     },
+    "/policies/dry-run": {
+      post: {
+        summary: "Dry-Run Policy Evaluation",
+        description:
+          "Evaluates a transaction against the active policy (or a specific policy version) without " +
+          "co-signing, submitting, or persisting anything. The response returns the overall decision " +
+          "together with a structured, per-rule decision list so operators and SDK consumers can " +
+          "understand exactly which rules matched, which were skipped, and why the transaction would " +
+          "be approved or denied. " +
+          "Dry-run is side-effect free: no signature is produced, no transaction is submitted to the " +
+          "Stellar network, and no policy state is mutated. Soroban simulation is performed only when " +
+          "the selected policy contains resource-fee rules, and simulation failures are reported in " +
+          "the response rather than as an HTTP error. " +
+          "The evaluation is performed against an immutable snapshot of the selected policy version " +
+          "(see the PolicySnapshot schema); the snapshotId in the response identifies the exact " +
+          "policy content that was evaluated. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: a malformed request body (missing xdr/walletAddress, non-integer or " +
+          "out-of-range version, unknown network or workload identifier) returns 400; an unknown " +
+          "policy or requested policy version returns 404; if the policy store cannot be read the " +
+          "endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  xdr: {
+                    type: "string",
+                    description: "Base64 encoded Stellar transaction envelope XDR to evaluate.",
+                    example: "AAAAAG...",
+                  },
+                  walletAddress: {
+                    type: "string",
+                    description: "Stellar public key address of the originating wallet.",
+                    example: "GAD7654...",
+                  },
+                  version: {
+                    type: "integer",
+                    minimum: 1,
+                    description:
+                      "Policy version to evaluate against. When omitted, the currently active " +
+                      "policy version is used.",
+                    example: 3,
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Select the policy configured for this network. Defaults to the server's " +
+                      "configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Select the policy dedicated to this workload. When omitted, the network's " +
+                      "default policy is used.",
+                    example: "payroll",
+                  },
+                },
+                required: ["xdr", "walletAddress"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description:
+              "Dry-run evaluation completed. The HTTP status is 200 regardless of whether the " +
+              "transaction would be approved or denied; inspect the approved field and the " +
+              "per-rule decisions.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/PolicyDryRunResult" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid request body (missing or malformed xdr/walletAddress, non-integer or " +
+              "out-of-range version, unknown network or workload identifier)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "404": { description: "Policy or requested policy version does not exist" },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Policy store could not be read" },
+        },
+      },
+    },
+    "/policies/versions": {
+      get: {
+        summary: "List Policy Versions",
+        description:
+          "Lists the immutable versions of a policy, newest first. Each entry reports the version " +
+          "number, its lifecycle status, the content digest, the immutable snapshot identifier, " +
+          "and the timestamps at which the version was created, approved, and activated. " +
+          "Versions are append-only: once written, a version's content and digest never change, " +
+          "and every evaluation records the snapshotId of the exact version it used. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: an unknown network or workload identifier returns 400; an unknown " +
+          "policy returns 404; if the policy store cannot be read the endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: "network",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the policy configured for this network. Defaults to the server's configured " +
+              "default network.",
+            example: "testnet",
+          },
+          {
+            name: "workload",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the policy dedicated to this workload. When omitted, the network's default " +
+              "policy is used.",
+            example: "payroll",
+          },
+          {
+            name: "status",
+            in: "query",
+            required: false,
+            schema: {
+              type: "string",
+              enum: ["DRAFT", "APPROVED", "ACTIVE", "REJECTED", "ARCHIVED"],
+            },
+            description: "Restrict the listing to versions with this lifecycle status.",
+          },
+          {
+            name: "limit",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+            description: "Maximum number of versions to return.",
+          },
+          {
+            name: "offset",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 0, default: 0 },
+            description: "Number of versions to skip for pagination.",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Policy versions",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    versions: {
+                      type: "array",
+                      items: { $ref: "#/components/schemas/PolicyVersionSummary" },
+                    },
+                    count: { type: "integer", example: 3 },
+                    activeVersion: {
+                      type: "integer",
+                      nullable: true,
+                      description: "Version number of the currently active policy, if any.",
+                      example: 3,
+                    },
+                  },
+                  required: ["versions", "count"],
+                },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid query parameter (out-of-range pagination values, unknown status, or an " +
+              "unknown network/workload identifier)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "404": { description: "Policy does not exist" },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Policy store could not be read" },
+        },
+      },
+    },
+    "/policies/versions/{version}": {
+      get: {
+        summary: "Get Policy Version Snapshot",
+        description:
+          "Returns the immutable evaluation snapshot for a single policy version. The snapshot " +
+          "contains the full policy content, its content digest, and the snapshotId that is " +
+          "recorded on every evaluation performed against this version. Snapshots are immutable: " +
+          "the response for a given version and snapshotId never changes. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: a non-integer or non-positive version returns 400; an unknown " +
+          "network or workload identifier returns 400; an unknown policy or version returns 404; " +
+          "if the policy store cannot be read the endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: "version",
+            in: "path",
+            required: true,
+            schema: { type: "integer", minimum: 1 },
+            description: "Policy version number to retrieve.",
+            example: 3,
+          },
+          {
+            name: "network",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the policy configured for this network. Defaults to the server's configured " +
+              "default network.",
+            example: "testnet",
+          },
+          {
+            name: "workload",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the policy dedicated to this workload. When omitted, the network's default " +
+              "policy is used.",
+            example: "payroll",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Immutable policy version snapshot",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/PolicySnapshot" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid version path parameter or unknown network/workload identifier",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "404": { description: "Policy or requested policy version does not exist" },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Policy store could not be read" },
+        },
+      },
+    },
+    "/policies/preview": {
+      post: {
+        summary: "Preview Policy Change and Impact Summary",
+        description:
+          "Previews the effect of a proposed policy change without persisting it. The request " +
+          "supplies a candidate policy document (the same shape as the document accepted by " +
+          "POST /policies/import) and, optionally, a set of sample transactions. The response " +
+          "contains a structured diff between the currently active policy and the candidate, plus " +
+          "an impact summary describing which rules were added, removed, or modified and how the " +
+          "decision for each supplied sample transaction would change. " +
+          "Preview is side-effect free: no policy version is created, no policy is activated, and " +
+          "no transaction is co-signed or submitted. " +
+          "When sample transactions are omitted, the impact summary is computed from rule-level " +
+          "analysis only and the sampleResults array is empty. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: a malformed request body (missing document, invalid sample " +
+          "transaction, unknown network or workload identifier) returns 400; a candidate document " +
+          "that fails schema validation returns 422 with a list of validation errors; an unknown " +
+          "base policy or base version returns 404; if the policy store cannot be read the " +
+          "endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  document: { $ref: "#/components/schemas/PolicyExportDocument" },
+                  baseVersion: {
+                    type: "integer",
+                    minimum: 1,
+                    description:
+                      "Version to diff the candidate against. When omitted, the currently active " +
+                      "policy version is used as the base.",
+                    example: 3,
+                  },
+                  samples: {
+                    type: "array",
+                    maxItems: 100,
+                    description:
+                      "Optional sample transactions used to compute the decision impact of the " +
+                      "proposed change. Each sample is evaluated against both the base policy and " +
+                      "the candidate policy.",
+                    items: {
+                      type: "object",
+                      properties: {
+                        label: {
+                          type: "string",
+                          description: "Caller-supplied label echoed back in sampleResults.",
+                          example: "payroll-100-xlm",
+                        },
+                        xdr: {
+                          type: "string",
+                          description: "Base64 encoded Stellar transaction envelope XDR.",
+                          example: "AAAAAG...",
+                        },
+                        walletAddress: {
+                          type: "string",
+                          description: "Stellar public key address of the originating wallet.",
+                          example: "GAD7654...",
+                        },
+                      },
+                      required: ["xdr", "walletAddress"],
+                    },
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Select the policy configured for this network. Defaults to the server's " +
+                      "configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Select the policy dedicated to this workload. When omitted, the network's " +
+                      "default policy is used.",
+                    example: "payroll",
+                  },
+                },
+                required: ["document"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Policy change preview and impact summary",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/PolicyChangePreview" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid request body (missing document, malformed sample transaction, non-integer " +
+              "or out-of-range baseVersion, unknown network or workload identifier)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "404": { description: "Base policy or base policy version does not exist" },
+          "422": {
+            description:
+              "Candidate policy document failed schema validation. No preview is produced. " +
+              "code is SCHEMA_VALIDATION_FAILED, UNSUPPORTED_SCHEMA_VERSION, or DIGEST_MISMATCH; " +
+              "errors lists each individual validation failure.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Policy document failed schema validation" },
+                    code: {
+                      type: "string",
+                      enum: [
+                        "SCHEMA_VALIDATION_FAILED",
+                        "UNSUPPORTED_SCHEMA_VERSION",
+                        "DIGEST_MISMATCH",
+                      ],
+                      example: "SCHEMA_VALIDATION_FAILED",
+                    },
+                    reason: { type: "string" },
+                    errors: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          path: {
+                            type: "string",
+                            description: "JSON pointer to the offending field.",
+                            example: "/rules/0/limit",
+                          },
+                          message: { type: "string", example: "must be greater than 0" },
+                        },
+                        required: ["path", "message"],
+                      },
+                    },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
+          },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Policy store could not be read" },
+        },
+      },
+    },
     "/policies/export": {
       get: {
         summary: "Export Policy",
@@ -609,424 +1012,3 @@ export const openApiSpec = {
                   required: ["error", "code", "reason"],
                 },
               },
-            },
-          },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "500": { description: "Policy store could not be written" },
-        },
-      },
-    },
-    "/policies/rollback": {
-      post: {
-        summary: "Rollback Policy to a Previously Approved Version",
-        description:
-          "Rolls the active policy back to a previously approved policy version. Only versions " +
-          "whose status is APPROVED (or that were previously active) are eligible; DRAFT, " +
-          "REJECTED, and never-approved versions are rejected with 422. " +
-          "A rollback does not delete history: it creates a new policy version whose content is " +
-          "identical to the target version and marks it ACTIVE, recording the target version as " +
-          "its rollback source. The rollback is audited with the acting operator and reason. " +
-          "Requires admin RBAC; non-admin callers receive 403. " +
-          "Failure semantics: an unknown target version returns 404; a target version that was " +
-          "never approved returns 422 with code VERSION_NOT_APPROVED; rolling back to the version " +
-          "that is already active returns 409 with code ALREADY_ACTIVE; an unknown network/workload " +
-          "identifier returns 400; if the policy store cannot be written the endpoint returns 500.",
-        security: [{ bearerAuth: [] }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  targetVersion: {
-                    type: "integer",
-                    minimum: 1,
-                    description:
-                      "Previously approved policy version to restore as the active policy.",
-                    example: 2,
-                  },
-                  reason: {
-                    type: "string",
-                    maxLength: 512,
-                    description: "Operator-supplied justification recorded in the audit trail.",
-                    example: "Reverting limit change after incident 1234",
-                  },
-                  network: {
-                    type: "string",
-                    description:
-                      "Select the policy configured for this network. Defaults to the server's configured default network.",
-                    example: "testnet",
-                  },
-                  workload: {
-                    type: "string",
-                    description:
-                      "Select the policy dedicated to this workload. When omitted, the network's default policy is used.",
-                    example: "payroll",
-                  },
-                },
-                required: ["targetVersion"],
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Policy rolled back; the newly created active version is returned",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/PolicyRollbackResult" },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid request body (missing or non-positive targetVersion, unknown network or " +
-              "workload identifier)",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Caller is not an admin" },
-          "404": { description: "Target policy version does not exist" },
-          "409": {
-            description:
-              "The target version is already the active policy version.",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    error: { type: "string", example: "Target version is already active" },
-                    code: { type: "string", enum: ["ALREADY_ACTIVE"] },
-                    reason: { type: "string" },
-                  },
-                  required: ["error", "code", "reason"],
-                },
-              },
-            },
-          },
-          "422": {
-            description:
-              "The target version was never approved and therefore cannot be restored.",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    error: { type: "string", example: "Target version was never approved" },
-                    code: { type: "string", enum: ["VERSION_NOT_APPROVED"] },
-                    reason: { type: "string" },
-                    targetVersion: { type: "integer", example: 2 },
-                  },
-                  required: ["error", "code", "reason"],
-                },
-              },
-            },
-          },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "500": { description: "Policy store could not be written" },
-        },
-      },
-    },
-    "/fee-bump": {
-      post: {
-        summary: "Wrap Fee-Bump Transaction",
-        description:
-          "Wraps a transaction envelope in a FeeBumpTransaction signed by the fee sponsor account. " +
-          "When multiple sponsor accounts are configured, the sponsor account is selected by the " +
-          "optional network and workload parameters (see the sponsor account selection rules below); " +
-          "if neither is supplied the default sponsor account for the request's network is used.",
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  xdr: {
-                    type: "string",
-                    description: "Base64 encoded Stellar transaction envelope XDR to wrap.",
-                    example: "AAAAAG...",
-                  },
-                  network: {
-                    type: "string",
-                    description:
-                      "Optional Stellar network identifier used to select the sponsor account " +
-                      "(e.g. testnet, mainnet, or a configured network name). Defaults to the " +
-                      "server's configured default network.",
-                    example: "testnet",
-                  },
-                  workload: {
-                    type: "string",
-                    description:
-                      "Optional workload identifier used to select a dedicated sponsor account " +
-                      "(e.g. payroll, dapp-session). When omitted, the network's default sponsor " +
-                      "account is used.",
-                    example: "payroll",
-                  },
-                },
-                required: ["xdr"],
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Fee bump transaction wrapped successfully",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    feeBumpXdr: { type: "string", example: "AAAAAG..." },
-                    sponsorAccount: {
-                      type: "string",
-                      description: "Stellar public key of the sponsor account that signed the fee bump.",
-                      example: "GAD7654...",
-                    },
-                    network: { type: "string", example: "testnet" },
-                    workload: { type: "string", nullable: true, example: "payroll" },
-                  },
-                  required: ["feeBumpXdr"],
-                },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid request validation error, including an unknown network or workload " +
-              "identifier that does not match any configured sponsor account",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "503": {
-            description:
-              "No sponsor account is configured for the requested network/workload combination",
-          },
-        },
-      },
-    },
-    "/fee-bump/submit": {
-      post: {
-        summary: "Submit Fee-Bump Transaction",
-        description:
-          "Wraps and immediately submits a transaction to the Stellar network using the fee sponsor account. " +
-          "Sponsor account selection follows the same network/workload rules as POST /fee-bump.",
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  xdr: {
-                    type: "string",
-                    description: "Base64 encoded Stellar transaction envelope XDR.",
-                    example: "AAAAAG...",
-                  },
-                  network: {
-                    type: "string",
-                    description:
-                      "Optional Stellar network identifier used to select the sponsor account. " +
-                      "Defaults to the server's configured default network.",
-                    example: "testnet",
-                  },
-                  workload: {
-                    type: "string",
-                    description:
-                      "Optional workload identifier used to select a dedicated sponsor account.",
-                    example: "payroll",
-                  },
-                },
-                required: ["xdr"],
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Transaction submitted successfully",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    hash: { type: "string", example: "7f3b..." },
-                    successful: { type: "boolean", example: true },
-                    sponsorAccount: {
-                      type: "string",
-                      description: "Stellar public key of the sponsor account that signed the fee bump.",
-                      example: "GAD7654...",
-                    },
-                  },
-                },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid request validation error, including an unknown network or workload identifier",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "503": {
-            description:
-              "No sponsor account is configured for the requested network/workload combination",
-          },
-        },
-      },
-    },
-    "/sponsor/accounts": {
-      get: {
-        summary: "List Sponsor Accounts",
-        description:
-          "Lists the sponsor accounts configured on this server, grouped by network and workload. " +
-          "Each entry reports the sponsor account public key, the network it operates on, the " +
-          "optional workload it is dedicated to, and whether it is the default account for its " +
-          "network. Requires admin RBAC; non-admin callers receive 403. " +
-          "Failure semantics: if no sponsor accounts are configured the endpoint returns an empty " +
-          "list with 200; if the sponsor configuration is invalid the endpoint returns 500.",
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          {
-            name: "network",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description: "Restrict the listing to sponsor accounts configured for this network.",
-            example: "testnet",
-          },
-          {
-            name: "workload",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description: "Restrict the listing to sponsor accounts dedicated to this workload.",
-            example: "payroll",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Configured sponsor accounts",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    accounts: {
-                      type: "array",
-                      items: { $ref: "#/components/schemas/SponsorAccount" },
-                    },
-                    count: { type: "integer", example: 2 },
-                  },
-                  required: ["accounts", "count"],
-                },
-              },
-            },
-          },
-          "400": { description: "Invalid query parameter" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Caller is not an admin" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "500": { description: "Sponsor account configuration is invalid" },
-        },
-      },
-    },
-    "/sponsor/reserves/exposure": {
-      get: {
-        summary: "Sponsor Reserve Exposure Report by Wallet",
-        description:
-          "Reports the reserve exposure of the fee sponsor account broken down by sponsored wallet. " +
-          "For each wallet the report includes the number of sponsored ledger entries (subentries), " +
-          "the reserve amount those entries lock up on the sponsor account, and the share of the " +
-          "sponsor's total exposure. Exposure is computed from the sponsor account's sponsorship " +
-          "relationships as observed on the configured Stellar network. " +
-          "Requires admin RBAC; non-admin callers receive 403. " +
-          "Results are ordered by exposure descending, then by wallet address ascending, and can be " +
-          "paginated with limit and offset. " +
-          "When multiple sponsor accounts are configured, the report is scoped to the account " +
-          "selected by the network and workload parameters; if neither is supplied the default " +
-          "sponsor account for the server's default network is used. " +
-          "Failure semantics: if the sponsor account is not configured the endpoint returns 503; " +
-          "if Horizon is unreachable or returns an error the endpoint returns 502 and no partial " +
-          "report is returned.",
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          {
-            name: "limit",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
-            description: "Maximum number of wallet exposure entries to return.",
-          },
-          {
-            name: "offset",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 0, default: 0 },
-            description: "Number of wallet exposure entries to skip for pagination.",
-          },
-          {
-            name: "wallet",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description:
-              "Restrict the report to a single sponsored wallet address. Must be a valid Stellar public key (G...).",
-            example: "GAD7654...",
-          },
-          {
-            name: "minExposure",
-            in: "query",
-            required: false,
-            schema: { type: "string", pattern: "^\\d+(\\.\\d+)?$" },
-            description:
-              "Only include wallets whose total reserve exposure is greater than or equal to this " +
-              "amount, expressed as a decimal string in the native asset (XLM).",
-            example: "1.5",
-          },
-          {
-            name: "network",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description:
-              "Select the sponsor account configured for this network. Defaults to the server's " +
-              "configured default network.",
-            example: "testnet",
-          },
-          {
-            name: "workload",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description:
-              "Select the sponsor account dedicated to this workload. When omitted, the network's " +
-              "default sponsor account is used.",
-            example: "payroll",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Sponsor reserve exposure report",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/SponsorReserveExposureReport" },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid query parameter (malformed wallet address, non-numeric minExposure, " +
-              "out-of-range pagination values, or an unknown network/workload identifier)",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Caller is not an admin" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "502": {
-            description:
-              "Upstream Stellar network (Horizon) request failed; no partial report is returned",
-          },
-          "503": {
-            description:
-              "Sponsor account is not configured on this server, or no sponsor account is " +
-              "configured for the

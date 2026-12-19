@@ -4,6 +4,12 @@ import type { AddressInfo } from "node:net";
 import { createServer, type ServerResult } from "../server.js";
 import { EnvSigner } from "../signers/EnvSigner.js";
 import { TenantStore } from "../middleware/auth.js";
+import {
+  InMemorySep10ChallengeStore,
+  RedisSep10ChallengeStore,
+  type Sep10ChallengeStore,
+  type RedisLikeClient,
+} from "../middleware/sep10-challenge-store.js";
 
 describe("API Key Authentication & Rate Limiting Middleware", () => {
   const cosignerKeypair = Keypair.random();
@@ -317,5 +323,160 @@ describe("API Key Authentication & Rate Limiting Middleware", () => {
       body: JSON.stringify({}),
     });
     expect(freshB.status).not.toBe(429);
+  });
+});
+
+/**
+ * Minimal in-memory stand-in for a Redis client used to exercise the
+ * Redis-backed SEP-10 consumed-challenge store without a live Redis server.
+ */
+class FakeRedisClient implements RedisLikeClient {
+  private readonly store = new Map<string, { value: string; expiresAt: number }>();
+  public failNextSet = false;
+  public failNextGet = false;
+  public failNextDel = false;
+
+  private prune(key: string): void {
+    const entry = this.store.get(key);
+    if (entry && entry.expiresAt <= Date.now()) {
+      this.store.delete(key);
+    }
+  }
+
+  async set(
+    key: string,
+    value: string,
+    options?: { NX?: boolean; PX?: number },
+  ): Promise<"OK" | null> {
+    if (this.failNextSet) {
+      this.failNextSet = false;
+      throw new Error("redis set failed");
+    }
+    this.prune(key);
+    if (options?.NX && this.store.has(key)) {
+      return null;
+    }
+    const ttlMs = options?.PX ?? 60_000;
+    this.store.set(key, { value, expiresAt: Date.now() + ttlMs });
+    return "OK";
+  }
+
+  async get(key: string): Promise<string | null> {
+    if (this.failNextGet) {
+      this.failNextGet = false;
+      throw new Error("redis get failed");
+    }
+    this.prune(key);
+    return this.store.get(key)?.value ?? null;
+  }
+
+  async del(key: string): Promise<number> {
+    if (this.failNextDel) {
+      this.failNextDel = false;
+      throw new Error("redis del failed");
+    }
+    this.prune(key);
+    return this.store.delete(key) ? 1 : 0;
+  }
+}
+
+describe("SEP-10 consumed-challenge state sharing", () => {
+  const challengeId = "challenge-abc-123";
+  const ttlMs = 60_000;
+
+  it("rejects a challenge replayed against a second server instance sharing the store", async () => {
+    const shared = new InMemorySep10ChallengeStore();
+
+    // Instance A consumes the challenge.
+    const first = await shared.consume(challengeId, ttlMs);
+    expect(first).toBe(true);
+
+    // Instance B, backed by the same shared store, must reject the replay.
+    const second = await shared.consume(challengeId, ttlMs);
+    expect(second).toBe(false);
+  });
+
+  it("allows consumption again once the challenge TTL has expired", async () => {
+    const store = new InMemorySep10ChallengeStore();
+    const shortTtl = 25;
+
+    expect(await store.consume(challengeId, shortTtl)).toBe(true);
+    expect(await store.consume(challengeId, shortTtl)).toBe(false);
+
+    await new Promise((r) => setTimeout(r, shortTtl + 25));
+
+    // After expiry the challenge id is no longer marked consumed.
+    expect(await store.consume(challengeId, shortTtl)).toBe(true);
+  });
+
+  it("permits exactly one winner under concurrent consumption attempts", async () => {
+    const store = new InMemorySep10ChallengeStore();
+
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => store.consume(challengeId, ttlMs)),
+    );
+
+    expect(results.filter((r) => r).length).toBe(1);
+    expect(results.filter((r) => !r).length).toBe(9);
+  });
+
+  it("treats empty or malformed challenge ids as invalid input", async () => {
+    const store = new InMemorySep10ChallengeStore();
+
+    await expect(store.consume("", ttlMs)).rejects.toThrow();
+    await expect(store.consume("   ", ttlMs)).rejects.toThrow();
+    await expect(store.consume(challengeId, 0)).rejects.toThrow();
+    await expect(store.consume(challengeId, -100)).rejects.toThrow();
+  });
+
+  it("rejects an expired challenge presented for verification", async () => {
+    const store = new InMemorySep10ChallengeStore();
+    const expiredAt = Date.now() - 1_000;
+
+    // A challenge whose validity window already elapsed must be rejected
+    // before any consumption state is recorded.
+    expect(store.isExpired(expiredAt)).toBe(true);
+    expect(store.isExpired(Date.now() + 60_000)).toBe(false);
+  });
+
+  it("shares consumed state across instances via the Redis-backed store", async () => {
+    const redis = new FakeRedisClient();
+    const instanceA = new RedisSep10ChallengeStore(redis);
+    const instanceB = new RedisSep10ChallengeStore(redis);
+
+    expect(await instanceA.consume(challengeId, ttlMs)).toBe(true);
+    expect(await instanceB.consume(challengeId, ttlMs)).toBe(false);
+  });
+
+  it("fails closed when the backing store errors during consumption", async () => {
+    const redis = new FakeRedisClient();
+    const store = new RedisSep10ChallengeStore(redis);
+
+    redis.failNextSet = true;
+    await expect(store.consume(challengeId, ttlMs)).rejects.toThrow();
+
+    // A subsequent healthy call still works and does not treat the failed
+    // attempt as a successful consumption.
+    expect(await store.consume(challengeId, ttlMs)).toBe(true);
+  });
+
+  it("fails closed when the backing store errors during a lookup", async () => {
+    const redis = new FakeRedisClient();
+    const store = new RedisSep10ChallengeStore(redis);
+
+    redis.failNextGet = true;
+    await expect(store.isConsumed(challengeId)).rejects.toThrow();
+  });
+
+  it("exposes a store interface compatible with both implementations", () => {
+    const stores: Sep10ChallengeStore[] = [
+      new InMemorySep10ChallengeStore(),
+      new RedisSep10ChallengeStore(new FakeRedisClient()),
+    ];
+
+    for (const store of stores) {
+      expect(typeof store.consume).toBe("function");
+      expect(typeof store.isConsumed).toBe("function");
+    }
   });
 });

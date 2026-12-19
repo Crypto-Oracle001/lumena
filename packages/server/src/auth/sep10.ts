@@ -57,58 +57,155 @@ function getJwtKeySet(): JwtKeySet {
 }
 
 // ---------------------------------------------------------------------------
-// Nonce replay protection
+// Consumed-challenge (replay) protection
 // ---------------------------------------------------------------------------
 
 /**
- * In-memory nonce store with TTL-based expiry. If a Redis client is provided
- * via `setNonceStore`, it will be used instead. The interface is intentionally
- * minimal so it can be swapped for a Redis-backed implementation.
+ * Minimal Redis client surface required by the shared consumed-challenge store.
+ * Compatible with `ioredis` and `node-redis` v4+ clients (their `set` method
+ * accepts the `NX` and `EX` options and resolves to `'OK'` or `null`).
  */
-export interface NonceStore {
-  has(nonce: string): Promise<boolean> | boolean;
-  add(nonce: string, ttlSeconds: number): Promise<void> | void;
+export interface RedisSetClient {
+  set(
+    key: string,
+    value: string,
+    mode: 'EX',
+    ttlSeconds: number,
+    flag: 'NX',
+  ): Promise<string | null>;
 }
 
-class InMemoryNonceStore implements NonceStore {
+/**
+ * Store tracking SEP-10 challenges that have already been consumed.
+ *
+ * `consume` MUST be atomic: it returns `true` only for the first caller that
+ * consumes a given challenge hash, and `false` for every subsequent caller
+ * (including callers on other server instances sharing the same backing
+ * store). Implementations must throw on backend errors so that callers can
+ * fail closed and reject verification rather than allowing a replay.
+ */
+export interface ConsumedChallengeStore {
+  consume(challengeHash: string, ttlSeconds: number): Promise<boolean>;
+}
+
+/**
+ * In-memory consumed-challenge store. Suitable for tests and single-instance
+ * deployments; state is NOT shared across server instances.
+ */
+export class InMemoryConsumedChallengeStore implements ConsumedChallengeStore {
   private readonly entries = new Map<string, number>();
 
   private prune(): void {
     const now = Date.now();
-    for (const [nonce, expiresAt] of this.entries) {
+    for (const [hash, expiresAt] of this.entries) {
       if (expiresAt <= now) {
-        this.entries.delete(nonce);
+        this.entries.delete(hash);
       }
     }
   }
 
-  has(nonce: string): boolean {
+  async consume(challengeHash: string, ttlSeconds: number): Promise<boolean> {
     this.prune();
-    const expiresAt = this.entries.get(nonce);
-    if (expiresAt === undefined) {
+    const now = Date.now();
+    const expiresAt = this.entries.get(challengeHash);
+    if (expiresAt !== undefined && expiresAt > now) {
       return false;
     }
-    if (expiresAt <= Date.now()) {
-      this.entries.delete(nonce);
-      return false;
-    }
+    this.entries.set(challengeHash, now + Math.max(1, ttlSeconds) * 1000);
     return true;
   }
+}
 
-  add(nonce: string, ttlSeconds: number): void {
-    this.prune();
-    this.entries.set(nonce, Date.now() + ttlSeconds * 1000);
+/**
+ * Redis-backed consumed-challenge store for multi-instance deployments.
+ *
+ * Uses `SET key value EX <ttl> NX`, which is atomic on the Redis server, so a
+ * challenge consumed on one instance is rejected on all instances sharing the
+ * same Redis. Backend errors are propagated to the caller (fail closed).
+ */
+export class RedisConsumedChallengeStore implements ConsumedChallengeStore {
+  constructor(
+    private readonly client: RedisSetClient,
+    private readonly keyPrefix: string = 'lumen:sep10:consumed:',
+  ) {}
+
+  async consume(challengeHash: string, ttlSeconds: number): Promise<boolean> {
+    const ttl = Math.max(1, Math.ceil(ttlSeconds));
+    const result = await this.client.set(
+      `${this.keyPrefix}${challengeHash}`,
+      '1',
+      'EX',
+      ttl,
+      'NX',
+    );
+    return result === 'OK';
   }
 }
 
-let nonceStore: NonceStore = new InMemoryNonceStore();
+/**
+ * Clock-skew margin (seconds) added to the remaining challenge validity when
+ * recording a consumed challenge, so entries outlive the challenge on every
+ * instance even if clocks drift slightly.
+ */
+const CONSUMED_CHALLENGE_SKEW_MARGIN_SECONDS = 60;
 
 /**
- * Allows swapping the nonce store (e.g. for a Redis-backed implementation).
+ * Computes the SHA-256 hex digest of a challenge transaction envelope. Used as
+ * the store key so the full envelope is never persisted.
  */
-export function setNonceStore(store: NonceStore): void {
-  nonceStore = store;
+export function hashChallengeEnvelope(signedXdr: string): string {
+  return crypto.createHash('sha256').update(signedXdr).digest('hex');
 }
+
+let consumedChallengeStore: ConsumedChallengeStore =
+  new InMemoryConsumedChallengeStore();
+
+/**
+ * Allows swapping the consumed-challenge store (e.g. for a Redis-backed
+ * implementation shared across server instances).
+ */
+export function setConsumedChallengeStore(store: ConsumedChallengeStore): void {
+  consumedChallengeStore = store;
+}
+
+/**
+ * Resolves the consumed-challenge store from environment configuration.
+ *
+ * Configuration:
+ *  - LUMEN_SEP10_CONSUMED_STORE: "memory" (default) or "redis".
+ *  - LUMEN_REDIS_URL: required when LUMEN_SEP10_CONSUMED_STORE=redis.
+ *  - LUMEN_SEP10_CONSUMED_KEY_PREFIX: optional Redis key prefix
+ *    (default: "lumen:sep10:consumed:").
+ *
+ * Failure semantics: if the Redis store is selected but cannot be constructed
+ * (missing URL or client), this throws so the server fails closed at startup.
+ * Runtime Redis errors during verification cause verification to reject.
+ */
+export function createConsumedChallengeStoreFromEnv(): ConsumedChallengeStore {
+  const mode = (process.env.LUMEN_SEP10_CONSUMED_STORE ?? 'memory').toLowerCase();
+  if (mode === 'memory') {
+    return new InMemoryConsumedChallengeStore();
+  }
+  if (mode === 'redis') {
+    const url = process.env.LUMEN_REDIS_URL;
+    if (!url) {
+      throw new Error(
+        'LUMEN_REDIS_URL is required when LUMEN_SEP10_CONSUMED_STORE=redis',
+      );
+    }
+    // Lazily require ioredis so single-instance deployments do not need it.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const Redis = require('ioredis');
+    const client = new Redis(url);
+    const prefix =
+      process.env.LUMEN_SEP10_CONSUMED_KEY_PREFIX ?? 'lumen:sep10:consumed:';
+    return new RedisConsumedChallengeStore(client, prefix);
+  }
+  throw new Error(
+    `Unsupported LUMEN_SEP10_CONSUMED_STORE value: ${mode} (expected "memory" or "redis")`,
+  );
+}
+=======
 
 // ---------------------------------------------------------------------------
 // Challenge building
@@ -277,13 +374,26 @@ export async function verifyChallenge(signedXdr: string): Promise<VerifyResult> 
     throw new Error('transaction is not signed by the client account');
   }
 
-  // Nonce replay protection.
+  // Replay protection: atomically consume the challenge envelope hash. The
+  // entry TTL is the remaining challenge validity plus a clock-skew margin.
+  // If the store errors (e.g. Redis unavailable), fail closed and reject.
   const nonce = Buffer.from(op.value).toString('base64');
-  const replayed = await nonceStore.has(nonce);
-  if (replayed) {
+  const challengeHash = hashChallengeEnvelope(signedXdr);
+  const remainingSeconds = Math.max(1, maxTime - now);
+  const consumeTtlSeconds =
+    remainingSeconds + CONSUMED_CHALLENGE_SKEW_MARGIN_SECONDS;
+  let consumed: boolean;
+  try {
+    consumed = await consumedChallengeStore.consume(
+      challengeHash,
+      consumeTtlSeconds,
+    );
+  } catch {
+    throw new Error('challenge replay store unavailable');
+  }
+  if (!consumed) {
     throw new Error('challenge has already been used');
   }
-  await nonceStore.add(nonce, CHALLENGE_TTL_SECONDS);
 
   return { account: clientAccount, nonce };
 }

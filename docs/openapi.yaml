@@ -535,9 +535,12 @@ paths:
       summary: Evaluate Transaction Against Policy (Dry Run)
       description: >
         Evaluates a base64-encoded transaction envelope XDR against the stored
-        policy for the wallet and returns the decision plus matched rules.
-        This is a dry run: it does not co-sign the transaction and does not
-        record velocity or any other state.
+        policy for the wallet and returns the decision plus structured
+        per-rule decisions. This is a dry run: it does not co-sign the
+        transaction and does not record velocity or any other state. When
+        `version` is supplied, the evaluation runs against that immutable
+        policy version snapshot instead of the current policy; the response
+        echoes the `policyVersion` used so callers can reproduce the decision.
       parameters:
         - name: walletId
           in: path
@@ -556,6 +559,13 @@ paths:
                   type: string
                   description: Base64 encoded Stellar transaction envelope XDR to evaluate.
                   example: AAAAAG...
+                version:
+                  type: integer
+                  minimum: 1
+                  description: >
+                    Optional policy version to evaluate against. When omitted the
+                    current policy is used. Unknown versions are rejected with 404.
+                  example: 2
               required:
                 - xdr
       responses:
@@ -568,11 +578,87 @@ paths:
         '400':
           description: Invalid request or malformed XDR
         '404':
+          description: No policy (or requested policy version) found for wallet
+  /policy/{walletId}/preview:
+    post:
+      summary: Preview Policy Change and Impact Summary
+      description: >
+        Previews the effect of replacing a wallet's policy with a candidate rule
+        set without persisting anything. Returns the candidate policy diff
+        (added, removed and changed rules) together with an impact summary
+        describing how the change affects recent transaction activity. This is a
+        dry run: no policy version is created and no state is mutated.
+      parameters:
+        - name: walletId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Stellar public key address of the wallet.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rules:
+                  type: array
+                  description: Candidate rule set to preview against the current policy.
+                  items:
+                    oneOf:
+                      - $ref: '#/components/schemas/SpendLimitRule'
+                      - $ref: '#/components/schemas/VelocityRule'
+                      - $ref: '#/components/schemas/AllowlistRule'
+                      - $ref: '#/components/schemas/MaxOperationsRule'
+                      - $ref: '#/components/schemas/ContractAllowlistRule'
+                      - $ref: '#/components/schemas/MemoRequirementRule'
+                overrides:
+                  type: array
+                  description: Optional explicit rule overrides for the candidate policy.
+                  items:
+                    type: object
+                parentId:
+                  type: string
+                  nullable: true
+                  description: Optional parent policy ID for the candidate policy.
+                activationAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: Optional activation timestamp for the candidate policy.
+                expiresAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: Optional expiry timestamp for the candidate policy.
+                lookbackDays:
+                  type: integer
+                  minimum: 1
+                  maximum: 90
+                  default: 30
+                  description: Number of days of recent activity used to compute the impact summary.
+              required:
+                - rules
+      responses:
+        '200':
+          description: Policy change preview and impact summary (no state mutation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyChangePreview'
+        '400':
+          description: Invalid candidate policy or malformed request
+        '404':
           description: No policy found for wallet
+=======
   /policy/{id}/versions:
     get:
       summary: List Policy Versions
-      description: Returns the immutable version history for a policy, newest first, including author and timestamp for each version.
+      description: >
+        Returns the immutable version history for a policy, newest first,
+        including author and timestamp for each version. Versions are immutable
+        evaluation snapshots: once written they are never modified or deleted.
       parameters:
         - name: id
           in: path
@@ -600,6 +686,38 @@ paths:
                   - count
         '404':
           description: Policy not found
+  /policy/{id}/versions/{version}:
+    get:
+      summary: Get Policy Version Snapshot
+      description: >
+        Returns a single immutable policy version snapshot, including the rules,
+        author and creation timestamp recorded when the version was written.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Policy ID.
+        - name: version
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          description: Version number to retrieve.
+          example: 2
+      responses:
+        '200':
+          description: Policy version snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyVersion'
+        '400':
+          description: Invalid version number
+        '404':
+          description: Policy or version not found
   /policy/{id}/rollback:
     post:
       summary: Roll Back Policy
@@ -1571,6 +1689,13 @@ components:
           example: true
         reasonCode:
           $ref: '#/components/schemas/PolicyReasonCode'
+        policyVersion:
+          type: integer
+          nullable: true
+          description: >
+            Version of the immutable policy snapshot used for this evaluation,
+            or null when the wallet has no versioned policy.
+          example: 2
         matchedRules:
           type: array
           description: Rules that were evaluated and matched during the dry run.
@@ -1607,6 +1732,91 @@ components:
         - allowed
         - reasonCode
         - matchedRules
+    PolicyChangePreview:
+      type: object
+      description: >
+        Result of previewing a candidate policy change. Nothing is persisted;
+        the response describes the diff against the current policy and the
+        projected impact on recent transaction activity.
+      properties:
+        walletId:
+          type: string
+          description: Stellar public key address of the wallet.
+          example: GAD7654...
+        currentVersion:
+          type: integer
+          nullable: true
+          description: Version number of the currently active policy, or null if none.
+          example: 2
+        diff:
+          type: object
+          description: Rule-level diff between the current and candidate policy.
+          properties:
+            added:
+              type: array
+              description: Rules present only in the candidate policy.
+              items:
+                type: object
+            removed:
+              type: array
+              description: Rules present only in the current policy.
+              items:
+                type: object
+            changed:
+              type: array
+              description: Rules present in both policies whose definition differs.
+              items:
+                type: object
+                properties:
+                  type:
+                    type: string
+                    example: spend_limit
+                  before:
+                    type: object
+                  after:
+                    type: object
+                required:
+                  - type
+                  - before
+                  - after
+          required:
+            - added
+            - removed
+            - changed
+        impact:
+          type: object
+          description: Projected impact of the candidate policy on recent activity.
+          properties:
+            lookbackDays:
+              type: integer
+              description: Number of days of recent activity analysed.
+              example: 30
+            evaluatedTransactions:
+              type: integer
+              description: Number of recent transactions re-evaluated against the candidate policy.
+              example: 120
+            newlyDenied:
+              type: integer
+              description: Transactions that would be denied under the candidate policy but are allowed today.
+              example: 4
+            newlyAllowed:
+              type: integer
+              description: Transactions that would be allowed under the candidate policy but are denied today.
+              example: 1
+            unchanged:
+              type: integer
+              description: Transactions whose decision is unaffected by the change.
+              example: 115
+          required:
+            - lookbackDays
+            - evaluatedTransactions
+            - newlyDenied
+            - newlyAllowed
+            - unchanged
+      required:
+        - walletId
+        - diff
+        - impact
     PolicyExportDocument:
       type: object
       description: Portable, schema-validated representation of a wallet policy.

@@ -13,6 +13,10 @@ The Lumen `PolicyEngine` allows integrators to enforce rules on wallets before t
    - [GET /policy/:walletId/export](#get-policywalletidexport)
    - [POST /policy/import](#post-policyimport)
    - [POST /policy/:walletId/rollback](#post-policywalletidrollback)
+   - [POST /policy/:walletId/dry-run](#post-policywalletiddry-run)
+   - [GET /policy/:walletId/versions](#get-policywalletidversions)
+   - [GET /policy/:walletId/versions/:version](#get-policywalletidversionsversion)
+   - [POST /policy/:walletId/preview](#post-policywalletidpreview)
 4. [Example Configurations](#4-example-configurations)
    - [Spend Limit Policy](#spend-limit-policy)
    - [USD Spend Limit Policy](#usd-spend-limit-policy)
@@ -26,6 +30,9 @@ The Lumen `PolicyEngine` allows integrators to enforce rules on wallets before t
 6. [Evaluation Reason Codes](#6-evaluation-reason-codes)
 7. [Policy Export and Import](#7-policy-export-and-import)
 8. [Rollback to a Previously Approved Policy Version](#8-rollback-to-a-previously-approved-policy-version)
+9. [Policy Dry-Run and Structured Rule Decisions](#9-policy-dry-run-and-structured-rule-decisions)
+10. [Policy Versioning and Immutable Evaluation Snapshots](#10-policy-versioning-and-immutable-evaluation-snapshots)
+11. [Policy Change Preview and Impact Summary](#11-policy-change-preview-and-impact-summary)
 
 ---
 
@@ -651,6 +658,222 @@ cannot be rolled back to.
 ```json
 {
   "error": "Policy version is not approved"
+}
+```
+
+### POST `/policy/:walletId/dry-run`
+
+Evaluates a candidate transaction against the wallet's active policy **without**
+co-signing, persisting state, or consuming velocity/spend counters. The response
+contains a structured per-rule decision list so integrators can explain exactly
+why a transaction would be allowed or denied.
+
+- **URL**: `/policy/:walletId/dry-run`
+- **Method**: `POST`
+- **Headers**:
+  - `Content-Type: application/json`
+
+#### Request Body
+```json
+{
+  "transaction": {
+    "source": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+    "destination": "GC2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+    "asset": "native",
+    "amount": "10",
+    "operations": 1,
+    "feeStroops": 100
+  },
+  "now": 1785542400
+}
+```
+
+`now` is optional (Unix seconds, UTC). When omitted the server clock is used.
+Supplying `now` lets integrators test activation/expiry windows and session key
+expiry deterministically.
+
+#### Response (200 OK)
+```json
+{
+  "allowed": false,
+  "reasonCode": "RULE_SPEND_LIMIT_EXCEEDED",
+  "reason": "amount 75 exceeds maxPerTx 50",
+  "policyId": "c1a2e3f4-5b6c-7d8e-9f0a-1b2c3d4e5f6a",
+  "policyVersion": 3,
+  "evaluatedAt": "2026-07-16T13:40:00.000Z",
+  "decisions": [
+    {
+      "ruleType": "spend_limit",
+      "ruleIndex": 0,
+      "allowed": false,
+      "reasonCode": "RULE_SPEND_LIMIT_EXCEEDED",
+      "reason": "amount 75 exceeds maxPerTx 50"
+    },
+    {
+      "ruleType": "velocity",
+      "ruleIndex": 1,
+      "allowed": true,
+      "reasonCode": "POLICY_ALLOWED",
+      "reason": "rule passed"
+    }
+  ]
+}
+```
+
+#### Response (404 Not Found)
+Returned when no policy configuration exists for the provided `walletId`.
+```json
+{
+  "error": "No policy found"
+}
+```
+
+#### Response (400 Bad Request)
+Returned when the transaction payload is malformed.
+```json
+{
+  "error": "Invalid transaction",
+  "reasonCode": "RULE_INVALID_INPUT"
+}
+```
+
+### GET `/policy/:walletId/versions`
+
+Lists the immutable version history for a wallet's policy, newest first.
+
+- **URL**: `/policy/:walletId/versions`
+- **Method**: `GET`
+
+#### Response (200 OK)
+```json
+{
+  "walletId": "GB2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "versions": [
+    {
+      "version": 3,
+      "status": "active",
+      "createdAt": "2026-07-16T13:40:00.000Z",
+      "snapshotId": "snap_9f0a1b2c3d4e"
+    },
+    {
+      "version": 2,
+      "status": "superseded",
+      "createdAt": "2026-07-15T09:00:00.000Z",
+      "snapshotId": "snap_1b2c3d4e5f6a"
+    }
+  ]
+}
+```
+
+### GET `/policy/:walletId/versions/:version`
+
+Retrieves a single immutable version, including its frozen evaluation snapshot.
+
+- **URL**: `/policy/:walletId/versions/:version`
+- **Method**: `GET`
+
+#### Response (200 OK)
+```json
+{
+  "version": 2,
+  "status": "superseded",
+  "createdAt": "2026-07-15T09:00:00.000Z",
+  "snapshotId": "snap_1b2c3d4e5f6a",
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "50",
+      "maxDaily": "200"
+    }
+  ]
+}
+```
+
+#### Response (404 Not Found)
+```json
+{
+  "error": "Policy version not found"
+}
+```
+
+### POST `/policy/:walletId/preview`
+
+Previews the impact of a proposed policy change without applying it. The
+candidate rules are evaluated against a caller-supplied set of sample
+transactions and compared with the currently active policy version.
+
+- **URL**: `/policy/:walletId/preview`
+- **Method**: `POST`
+- **Headers**:
+  - `Content-Type: application/json`
+
+#### Request Body
+```json
+{
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "25",
+      "maxDaily": "100"
+    }
+  ],
+  "samples": [
+    {
+      "label": "payroll",
+      "transaction": {
+        "source": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+        "destination": "GC2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+        "asset": "native",
+        "amount": "40"
+      }
+    }
+  ]
+}
+```
+
+#### Response (200 OK)
+```json
+{
+  "baseVersion": 3,
+  "summary": {
+    "total": 1,
+    "newlyDenied": 1,
+    "newlyAllowed": 0,
+    "unchanged": 0
+  },
+  "impacts": [
+    {
+      "label": "payroll",
+      "before": {
+        "allowed": true,
+        "reasonCode": "POLICY_ALLOWED"
+      },
+      "after": {
+        "allowed": false,
+        "reasonCode": "RULE_SPEND_LIMIT_EXCEEDED",
+        "ruleType": "spend_limit",
+        "ruleIndex": 0
+      },
+      "change": "newly_denied"
+    }
+  ]
+}
+```
+
+#### Response (400 Bad Request)
+Returned when the candidate rules fail schema validation or `samples` is not an
+array.
+```json
+{
+  "error": "Invalid policy document",
+  "errors": [
+    {
+      "path": "/rules/0/maxPerTx",
+      "message": "must match pattern ^[0-9]+(?:\\.[0-9]+)?$"
+    }
+  ]
 }
 ```
 
@@ -1552,4 +1775,231 @@ whose rules match the target version, leaving the full version history intact.
 // Roll back to version 2 after a bad policy change in version 3.
 const restored = await client.rollbackPolicy(walletId, 2);
 console.log(restored.version, restored.rolledBackFrom); // 4, 2
+```
+
+---
+
+## 9. Policy Dry-Run and Structured Rule Decisions
+
+`POST /policy/:walletId/dry-run` lets integrators validate a transaction against
+the wallet's active policy before submitting it for co-signing. It is a pure
+read: it never co-signs, never persists state, and never increments velocity or
+spend counters.
+
+### Structured rule decisions
+
+Every dry-run response includes a `decisions` array with one entry per
+evaluated rule, in evaluation order:
+
+```typescript
+export interface PolicyRuleDecision {
+  ruleType: PolicyRule["type"];
+  ruleIndex: number;
+  allowed: boolean;
+  reasonCode: PolicyEvaluationReasonCode;
+  reason: string;
+}
+
+export interface PolicyDryRunResult {
+  allowed: boolean;
+  reasonCode: PolicyEvaluationReasonCode;
+  reason: string;
+  policyId: string;
+  policyVersion: number;
+  evaluatedAt: string;
+  decisions: PolicyRuleDecision[];
+}
+```
+
+- `decisions` is always present, even when the transaction is allowed.
+- Rules are evaluated in order; the top-level `allowed`, `reasonCode`, and
+  `reason` mirror the first failing decision (or `POLICY_ALLOWED` when every
+  rule passes).
+- Rules outside their activation/expiry window appear in `decisions` with
+  `allowed: true` and `reasonCode: "RULE_RULE_INACTIVE"`.
+- Inheritance resolution failures (`RULE_INHERITANCE_CYCLE`,
+  `RULE_INHERITANCE_PARENT_MISSING`) fail closed and are reported at the top
+  level with an empty `decisions` array.
+
+### Configuration
+
+- Dry-run uses the same `PolicyEngine` and reason codes as live evaluation, so
+  results are consistent with co-signing decisions.
+- `now` may be supplied to pin the evaluation clock; it must be a non-negative
+  integer (Unix seconds). Invalid values are rejected with `RULE_INVALID_INPUT`.
+- Dry-run requires the same authentication as other policy endpoints; it does
+  not bypass authentication, signing, or network validation boundaries.
+
+### Failure semantics
+
+| Status | Condition | Body |
+| --- | --- | --- |
+| `400 Bad Request` | Malformed transaction payload or invalid `now` | `{ "error": "Invalid transaction", "reasonCode": "RULE_INVALID_INPUT" }` |
+| `404 Not Found` | Wallet has no policy | `{ "error": "No policy found" }` |
+| `401 Unauthorized` | Missing or invalid credentials | `{ "error": "Unauthorized" }` |
+
+### Example
+
+```typescript
+const result = await client.dryRunPolicy(walletId, {
+  transaction: { asset: "native", amount: "75", destination: "GC2X..." },
+});
+
+for (const decision of result.decisions) {
+  console.log(decision.ruleIndex, decision.ruleType, decision.reasonCode);
+}
+```
+
+---
+
+## 10. Policy Versioning and Immutable Evaluation Snapshots
+
+Every policy mutation (create, import, rollback) appends a new version to the
+wallet's history. Versions are append-only and never rewritten.
+
+### Version model
+
+```typescript
+export type PolicyVersionStatus = "active" | "superseded" | "pending" | "rejected";
+
+export interface PolicyVersion {
+  version: number;          // Monotonic, starts at 1
+  status: PolicyVersionStatus;
+  createdAt: string;        // ISO 8601
+  snapshotId: string;       // Immutable evaluation snapshot identifier
+  rules: PolicyRule[];
+}
+```
+
+### Immutable evaluation snapshots
+
+Each version is paired with an immutable evaluation snapshot that freezes the
+fully resolved rule set at the moment the version was created:
+
+- The snapshot contains the resolved rules **after** inheritance resolution, so
+  later changes to a parent policy never alter how an older version evaluates.
+- Snapshots are content-addressed (`snapshotId`) and are never mutated; a new
+  version always produces a new snapshot.
+- Evaluation results record the `policyVersion` and `snapshotId` used, so a
+  decision can be reproduced exactly.
+- Snapshots are retained for the lifetime of the wallet's policy history and
+  are not garbage-collected by rollback.
+
+### Configuration
+
+- Version numbers are assigned by the server and are strictly increasing per
+  wallet; clients cannot choose a version number.
+- Only one version per wallet is `active` at a time. Creating a new version
+  marks the previous active version `superseded`.
+- `GET /policy/:walletId/versions` returns the history newest-first;
+  `GET /policy/:walletId/versions/:version` returns a single version including
+  its frozen rules.
+
+### Failure semantics
+
+| Status | Condition | Body |
+| --- | --- | --- |
+| `400 Bad Request` | `version` is not a positive integer | `{ "error": "Invalid version" }` |
+| `404 Not Found` | Wallet has no policy or version does not exist | `{ "error": "Policy version not found" }` |
+
+- Snapshot creation is atomic with version creation: a version is never
+  visible without its snapshot.
+- If snapshot persistence fails, the version creation fails and the previous
+  active version remains in effect (fail closed, no partial state).
+
+### Example
+
+```typescript
+const { versions } = await client.listPolicyVersions(walletId);
+const previous = await client.getPolicyVersion(walletId, versions[1].version);
+console.log(previous.snapshotId, previous.rules);
+```
+
+---
+
+## 11. Policy Change Preview and Impact Summary
+
+`POST /policy/:walletId/preview` evaluates a candidate rule set against a
+caller-supplied list of sample transactions and reports how each sample's
+decision would change relative to the currently active policy version. Nothing
+is persisted and no version is created.
+
+### Request model
+
+```typescript
+export interface PolicyPreviewSample {
+  label?: string;
+  transaction: PolicyTransaction;
+}
+
+export interface PolicyPreviewRequest {
+  rules: PolicyRule[];
+  samples: PolicyPreviewSample[];
+  now?: number; // Optional Unix seconds (UTC) evaluation clock
+}
+```
+
+### Response model
+
+```typescript
+export type PolicyPreviewChange = "newly_allowed" | "newly_denied" | "unchanged";
+
+export interface PolicyPreviewImpact {
+  label?: string;
+  before: PolicyEvaluationResult;
+  after: PolicyEvaluationResult;
+  change: PolicyPreviewChange;
+}
+
+export interface PolicyPreviewSummary {
+  total: number;
+  newlyDenied: number;
+  newlyAllowed: number;
+  unchanged: number;
+}
+
+export interface PolicyPreviewResult {
+  baseVersion: number;
+  summary: PolicyPreviewSummary;
+  impacts: PolicyPreviewImpact[];
+}
+```
+
+### Behavior
+
+- `before` is evaluated with the currently active policy version (and its
+  immutable snapshot); `after` is evaluated with the candidate `rules`.
+- `change` is `newly_denied` when `before.allowed` is `true` and
+  `after.allowed` is `false`, `newly_allowed` for the reverse, and `unchanged`
+  otherwise.
+- `summary` counts each `change` category across all samples; `total` equals
+  `samples.length`.
+- `impacts` preserves the order of `samples`.
+- Candidate rules are validated with the same schema as `POST /policy` before
+  any evaluation runs.
+- Preview requires the same authentication as other policy endpoints and does
+  not bypass signing or network validation boundaries.
+
+### Failure semantics
+
+| Status | Condition | Body |
+| --- | --- | --- |
+| `400 Bad Request` | Candidate rules fail schema validation, `samples` is not an array, or a sample transaction is malformed | `{ "error": "Invalid policy document", "errors": [...] }` |
+| `404 Not Found` | Wallet has no active policy to compare against | `{ "error": "No policy found" }` |
+| `401 Unauthorized` | Missing or invalid credentials | `{ "error": "Unauthorized" }` |
+
+- An empty `samples` array is valid and returns `summary.total === 0` with an
+  empty `impacts` array.
+- Preview never mutates the active policy, its version history, or its
+  snapshots.
+
+### Example
+
+```typescript
+const preview = await client.previewPolicyChange(walletId, {
+  rules: [{ type: "spend_limit", asset: "native", maxPerTx: "25", maxDaily: "100" }],
+  samples: [{ label: "payroll", transaction: { asset: "native", amount: "40" } }],
+});
+
+console.log(preview.summary.newlyDenied); // 1
 ```

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Policy, PolicyStore } from "@lumen/types";
@@ -6,12 +7,21 @@ import { validatePolicyRules } from "../engine.js";
 /**
  * Immutable snapshot of a policy at a point in time. Created on every
  * create/update so operators can audit and roll back changes (#500).
+ *
+ * Snapshots are append-only: once created they are deep-frozen and must never
+ * be mutated. Each snapshot carries a deterministic `hash` of its content so
+ * evaluation results can reference the exact policy state that was applied
+ * (#643).
  */
 export interface PolicyVersion {
   policyId: string;
   version: number;
   author: string;
   timestamp: number;
+  /** ISO timestamp of when the snapshot was created. */
+  createdAt?: string;
+  /** Deterministic content hash of the snapshot policy. */
+  hash?: string;
   policy: Policy;
   /**
    * Whether this version has been approved and is therefore eligible as a
@@ -19,6 +29,126 @@ export interface PolicyVersion {
    * with snapshots created before approval tracking existed.
    */
   approved?: boolean;
+}
+
+/** Error thrown when a caller attempts to mutate an immutable snapshot. */
+export class PolicySnapshotImmutableError extends Error {
+  constructor(message: string = "Policy snapshots are immutable and cannot be modified") {
+    super(message);
+    this.name = "PolicySnapshotImmutableError";
+  }
+}
+
+/** Error thrown when a requested policy version does not exist. */
+export class PolicyVersionNotFoundError extends Error {
+  readonly policyId: string;
+  readonly version: number;
+
+  constructor(policyId: string, version: number) {
+    super(`Policy version ${version} not found for ${policyId}`);
+    this.name = "PolicyVersionNotFoundError";
+    this.policyId = policyId;
+    this.version = version;
+  }
+}
+
+/** Reference to the exact policy snapshot used for an evaluation. */
+export interface PolicyVersionReference {
+  policyId: string;
+  version: number;
+  hash: string;
+}
+
+/** Result of evaluating a policy against a specific immutable snapshot. */
+export interface PolicyVersionEvaluation {
+  policyId: string;
+  version: number;
+  hash: string;
+  policy: Policy;
+  evaluatedAt: number;
+}
+
+/** Canonical JSON serialisation with sorted object keys for stable hashing. */
+function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalize(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const entries = keys
+    .filter((key) => obj[key] !== undefined)
+    .map((key) => `${JSON.stringify(key)}:${canonicalize(obj[key])}`);
+  return `{${entries.join(",")}}`;
+}
+
+/** Computes a deterministic content hash for a policy snapshot. */
+export function computePolicyHash(policy: Policy): string {
+  const normalised: Record<string, unknown> = {
+    ...(policy as unknown as Record<string, unknown>),
+    createdAt:
+      policy.createdAt instanceof Date
+        ? policy.createdAt.toISOString()
+        : policy.createdAt,
+  };
+  return crypto.createHash("sha256").update(canonicalize(normalised)).digest("hex");
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return value;
+  if (Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    deepFreeze((value as Record<string, unknown>)[key]);
+  }
+  return value;
+}
+
+/**
+ * Creates a deep-frozen, immutable snapshot record. Any attempt to mutate the
+ * returned object (or nested policy data) throws in strict mode.
+ */
+function createSnapshot(
+  policy: Policy,
+  version: number,
+  author: string,
+  approved: boolean,
+  timestamp: number = Date.now(),
+): PolicyVersion {
+  const cloned = clonePolicy(policy);
+  const snapshot: PolicyVersion = {
+    policyId: policy.walletId,
+    version,
+    author,
+    timestamp,
+    createdAt: new Date(timestamp).toISOString(),
+    hash: computePolicyHash(cloned),
+    policy: cloned,
+    approved,
+  };
+  return deepFreeze(snapshot);
+}
+
+/** Ensures a loaded snapshot is frozen and carries a hash/createdAt. */
+function normaliseSnapshot(snapshot: PolicyVersion): PolicyVersion {
+  if (!snapshot.hash) {
+    snapshot.hash = computePolicyHash(snapshot.policy);
+  }
+  if (!snapshot.createdAt) {
+    snapshot.createdAt = new Date(snapshot.timestamp).toISOString();
+  }
+  return deepFreeze(snapshot);
+}
+
+/** Serialises a snapshot for persistence, dropping frozen-ness. */
+function serialiseSnapshot(snapshot: PolicyVersion): PolicyVersion {
+  return JSON.parse(JSON.stringify(snapshot)) as PolicyVersion;
 }
 
 /**
@@ -316,8 +446,34 @@ export class InMemoryPolicyStore implements PolicyStore {
   }
 
   async savePolicy(policy: Policy, author: string = "system"): Promise<void> {
-    this.policies.set(policy.walletId, policy);
-    await this.savePolicyVersion(policy, author);
+    // Serialise concurrent updates per wallet so version numbers stay monotonic.
+    await this.withWalletLock(policy.walletId, async () => {
+      const snapshot = await this.savePolicyVersion(policy, author);
+      const active = clonePolicy(policy);
+      active.version = snapshot.version;
+      this.policies.set(policy.walletId, active);
+    });
+  }
+
+  private locks: Map<string, Promise<unknown>> = new Map();
+
+  private async withWalletLock<T>(walletId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(walletId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    this.locks.set(
+      walletId,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    try {
+      return await run;
+    } finally {
+      if (this.locks.get(walletId) === run) {
+        this.locks.delete(walletId);
+      }
+    }
   }
 
   async savePolicyVersion(
@@ -325,20 +481,15 @@ export class InMemoryPolicyStore implements PolicyStore {
     author: string = "system",
     approved: boolean = true,
   ): Promise<PolicyVersion> {
-    const existing = this.versions.get(policy.walletId) ?? [];
-    const nextVersion =
-      existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
-    const snapshot: PolicyVersion = {
-      policyId: policy.walletId,
-      version: nextVersion,
-      author,
-      timestamp: Date.now(),
-      policy: clonePolicy(policy),
-      approved,
-    };
-    existing.push(snapshot);
-    this.versions.set(policy.walletId, existing);
-    return snapshot;
+    return this.withWalletLock(policy.walletId, async () => {
+      const existing = this.versions.get(policy.walletId) ?? [];
+      const nextVersion =
+        existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
+      const snapshot = createSnapshot(policy, nextVersion, author, approved);
+      existing.push(snapshot);
+      this.versions.set(policy.walletId, existing);
+      return snapshot;
+    });
   }
 
   async listPolicyVersions(policyId: string): Promise<PolicyVersion[]> {
@@ -348,6 +499,49 @@ export class InMemoryPolicyStore implements PolicyStore {
   async getPolicyVersion(policyId: string, version: number): Promise<PolicyVersion | null> {
     const list = this.versions.get(policyId) ?? [];
     return list.find((v) => v.version === version) ?? null;
+  }
+
+  async getPolicyVersionByHash(
+    policyId: string,
+    hash: string,
+  ): Promise<PolicyVersion | null> {
+    const list = this.versions.get(policyId) ?? [];
+    return list.find((v) => v.hash === hash) ?? null;
+  }
+
+  /**
+   * Evaluates a policy against a specific immutable snapshot. When `version`
+   * is omitted the active policy is used (treated as version 1 when no
+   * snapshots exist for backwards compatibility).
+   */
+  async evaluatePolicyVersion(
+    policyId: string,
+    version?: number,
+  ): Promise<PolicyVersionEvaluation> {
+    let snapshot: PolicyVersion | null = null;
+    if (version !== undefined) {
+      snapshot = await this.getPolicyVersion(policyId, version);
+      if (!snapshot) {
+        throw new PolicyVersionNotFoundError(policyId, version);
+      }
+    } else {
+      const list = this.versions.get(policyId) ?? [];
+      snapshot = list.length > 0 ? list[list.length - 1] : null;
+      if (!snapshot) {
+        const active = this.policies.get(policyId);
+        if (!active) {
+          throw new PolicyVersionNotFoundError(policyId, 1);
+        }
+        snapshot = createSnapshot(active, active.version || 1, "system", true);
+      }
+    }
+    return {
+      policyId,
+      version: snapshot.version,
+      hash: snapshot.hash ?? computePolicyHash(snapshot.policy),
+      policy: snapshot.policy,
+      evaluatedAt: Date.now(),
+    };
   }
 
   async rollbackPolicy(
@@ -376,10 +570,15 @@ export class InMemoryPolicyStore implements PolicyStore {
     }
     const restored = clonePolicy(target.policy);
     restored.walletId = policyId;
-    const list = this.versions.get(policyId) ?? [];
-    restored.version = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
-    this.policies.set(policyId, restored);
-    await this.savePolicyVersion(restored, author);
+    await this.withWalletLock(policyId, async () => {
+      const list = this.versions.get(policyId) ?? [];
+      const nextVersion = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
+      restored.version = nextVersion;
+      const snapshot = createSnapshot(restored, nextVersion, author, true);
+      list.push(snapshot);
+      this.versions.set(policyId, list);
+      this.policies.set(policyId, restored);
+    });
     emitPolicyAudit({
       action: "rollback",
       policyId,
@@ -533,9 +732,16 @@ export class FilePolicyStore implements PolicyStore {
                 );
               }
               const list = this.versions.get(v.policyId) ?? [];
-              list.push(v);
+              list.push(normaliseSnapshot(v));
               list.sort((a, b) => a.version - b.version);
               this.versions.set(v.policyId, list);
+            }
+          }
+          // Backwards compatibility: policies without snapshots are treated as version 1.
+          for (const p of this.policies.values()) {
+            if (!this.versions.has(p.walletId)) {
+              const snapshot = createSnapshot(p, p.version || 1, "system", true);
+              this.versions.set(p.walletId, [snapshot]);
             }
           }
         }
@@ -552,7 +758,9 @@ export class FilePolicyStore implements PolicyStore {
     const tempPath = `${this.filePath}.tmp.${Date.now()}.${Math.random().toString(36).slice(2)}`;
     const allVersions: PolicyVersion[] = [];
     for (const list of this.versions.values()) {
-      allVersions.push(...list);
+      for (const snapshot of list) {
+        allVersions.push(serialiseSnapshot(snapshot));
+      }
     }
     const data = JSON.stringify(
       { policies: Array.from(this.policies.values()), versions: allVersions },
@@ -592,10 +800,35 @@ export class FilePolicyStore implements PolicyStore {
     return Array.from(this.policies.values());
   }
 
+  private locks: Map<string, Promise<unknown>> = new Map();
+
+  private async withWalletLock<T>(walletId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(walletId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    this.locks.set(
+      walletId,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    try {
+      return await run;
+    } finally {
+      if (this.locks.get(walletId) === run) {
+        this.locks.delete(walletId);
+      }
+    }
+  }
+
   async savePolicy(policy: Policy, author: string = "system"): Promise<void> {
-    this.policies.set(policy.walletId, policy);
-    await this.savePolicyVersion(policy, author);
-    await this.persist();
+    await this.withWalletLock(policy.walletId, async () => {
+      const snapshot = await this.savePolicyVersion(policy, author);
+      const active = clonePolicy(policy);
+      active.version = snapshot.version;
+      this.policies.set(policy.walletId, active);
+      await this.persist();
+    });
   }
 
   async savePolicyVersion(
@@ -603,20 +836,15 @@ export class FilePolicyStore implements PolicyStore {
     author: string = "system",
     approved: boolean = true,
   ): Promise<PolicyVersion> {
-    const existing = this.versions.get(policy.walletId) ?? [];
-    const nextVersion =
-      existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
-    const snapshot: PolicyVersion = {
-      policyId: policy.walletId,
-      version: nextVersion,
-      author,
-      timestamp: Date.now(),
-      policy: clonePolicy(policy),
-      approved,
-    };
-    existing.push(snapshot);
-    this.versions.set(policy.walletId, existing);
-    return snapshot;
+    return this.withWalletLock(policy.walletId, async () => {
+      const existing = this.versions.get(policy.walletId) ?? [];
+      const nextVersion =
+        existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
+      const snapshot = createSnapshot(policy, nextVersion, author, approved);
+      existing.push(snapshot);
+      this.versions.set(policy.walletId, existing);
+      return snapshot;
+    });
   }
 
   async listPolicyVersions(policyId: string): Promise<PolicyVersion[]> {
@@ -626,6 +854,49 @@ export class FilePolicyStore implements PolicyStore {
   async getPolicyVersion(policyId: string, version: number): Promise<PolicyVersion | null> {
     const list = this.versions.get(policyId) ?? [];
     return list.find((v) => v.version === version) ?? null;
+  }
+
+  async getPolicyVersionByHash(
+    policyId: string,
+    hash: string,
+  ): Promise<PolicyVersion | null> {
+    const list = this.versions.get(policyId) ?? [];
+    return list.find((v) => v.hash === hash) ?? null;
+  }
+
+  /**
+   * Evaluates a policy against a specific immutable snapshot. When `version`
+   * is omitted the active policy is used (treated as version 1 when no
+   * snapshots exist for backwards compatibility).
+   */
+  async evaluatePolicyVersion(
+    policyId: string,
+    version?: number,
+  ): Promise<PolicyVersionEvaluation> {
+    let snapshot: PolicyVersion | null = null;
+    if (version !== undefined) {
+      snapshot = await this.getPolicyVersion(policyId, version);
+      if (!snapshot) {
+        throw new PolicyVersionNotFoundError(policyId, version);
+      }
+    } else {
+      const list = this.versions.get(policyId) ?? [];
+      snapshot = list.length > 0 ? list[list.length - 1] : null;
+      if (!snapshot) {
+        const active = this.policies.get(policyId);
+        if (!active) {
+          throw new PolicyVersionNotFoundError(policyId, 1);
+        }
+        snapshot = createSnapshot(active, active.version || 1, "system", true);
+      }
+    }
+    return {
+      policyId,
+      version: snapshot.version,
+      hash: snapshot.hash ?? computePolicyHash(snapshot.policy),
+      policy: snapshot.policy,
+      evaluatedAt: Date.now(),
+    };
   }
 
   async rollbackPolicy(
@@ -654,11 +925,16 @@ export class FilePolicyStore implements PolicyStore {
     }
     const restored = clonePolicy(target.policy);
     restored.walletId = policyId;
-    const list = this.versions.get(policyId) ?? [];
-    restored.version = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
-    this.policies.set(policyId, restored);
-    await this.savePolicyVersion(restored, author);
-    await this.persist();
+    await this.withWalletLock(policyId, async () => {
+      const list = this.versions.get(policyId) ?? [];
+      const nextVersion = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
+      restored.version = nextVersion;
+      const snapshot = createSnapshot(restored, nextVersion, author, true);
+      list.push(snapshot);
+      this.versions.set(policyId, list);
+      this.policies.set(policyId, restored);
+      await this.persist();
+    });
     emitPolicyAudit({
       action: "rollback",
       policyId,
@@ -993,10 +1269,35 @@ export class RedisPolicyStore implements PolicyStore {
     return `${this.keyPrefix}policies:versions:${policyId}`;
   }
 
+  private locks: Map<string, Promise<unknown>> = new Map();
+
+  private async withWalletLock<T>(walletId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(walletId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    this.locks.set(
+      walletId,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    try {
+      return await run;
+    } finally {
+      if (this.locks.get(walletId) === run) {
+        this.locks.delete(walletId);
+      }
+    }
+  }
+
   async savePolicy(policy: Policy, author: string = "system"): Promise<void> {
-    const key = `${this.keyPrefix}policy:${policy.walletId}`;
-    await this.redis.set(key, JSON.stringify(policy));
-    await this.savePolicyVersion(policy, author);
+    await this.withWalletLock(policy.walletId, async () => {
+      const snapshot = await this.savePolicyVersion(policy, author);
+      const active = clonePolicy(policy);
+      active.version = snapshot.version;
+      const key = `${this.keyPrefix}policy:${policy.walletId}`;
+      await this.redis.set(key, JSON.stringify(active));
+    });
     // Best-effort broadcast; never blocks or fails the save.
     void publishPolicyUpdate(this.redis, policy.walletId, "save");
   }
@@ -1006,20 +1307,18 @@ export class RedisPolicyStore implements PolicyStore {
     author: string = "system",
     approved: boolean = true,
   ): Promise<PolicyVersion> {
-    const existing = await this.listPolicyVersions(policy.walletId);
-    const nextVersion =
-      existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
-    const snapshot: PolicyVersion = {
-      policyId: policy.walletId,
-      version: nextVersion,
-      author,
-      timestamp: Date.now(),
-      policy: clonePolicy(policy),
-      approved,
-    };
-    existing.push(snapshot);
-    await this.redis.set(this.versionsKey(policy.walletId), JSON.stringify(existing));
-    return snapshot;
+    return this.withWalletLock(policy.walletId, async () => {
+      const existing = await this.listPolicyVersions(policy.walletId);
+      const nextVersion =
+        existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
+      const snapshot = createSnapshot(policy, nextVersion, author, approved);
+      existing.push(snapshot);
+      await this.redis.set(
+        this.versionsKey(policy.walletId),
+        JSON.stringify(existing.map(serialiseSnapshot)),
+      );
+      return snapshot;
+    });
   }
 
   async listPolicyVersions(policyId: string): Promise<PolicyVersion[]> {
@@ -1028,7 +1327,9 @@ export class RedisPolicyStore implements PolicyStore {
     try {
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
-      return (parsed as PolicyVersion[]).sort((a, b) => a.version - b.version);
+      return (parsed as PolicyVersion[])
+        .map((v) => normaliseSnapshot(v))
+        .sort((a, b) => a.version - b.version);
     } catch {
       return [];
     }
@@ -1037,6 +1338,49 @@ export class RedisPolicyStore implements PolicyStore {
   async getPolicyVersion(policyId: string, version: number): Promise<PolicyVersion | null> {
     const list = await this.listPolicyVersions(policyId);
     return list.find((v) => v.version === version) ?? null;
+  }
+
+  async getPolicyVersionByHash(
+    policyId: string,
+    hash: string,
+  ): Promise<PolicyVersion | null> {
+    const list = await this.listPolicyVersions(policyId);
+    return list.find((v) => v.hash === hash) ?? null;
+  }
+
+  /**
+   * Evaluates a policy against a specific immutable snapshot. When `version`
+   * is omitted the active policy is used (treated as version 1 when no
+   * snapshots exist for backwards compatibility).
+   */
+  async evaluatePolicyVersion(
+    policyId: string,
+    version?: number,
+  ): Promise<PolicyVersionEvaluation> {
+    let snapshot: PolicyVersion | null = null;
+    if (version !== undefined) {
+      snapshot = await this.getPolicyVersion(policyId, version);
+      if (!snapshot) {
+        throw new PolicyVersionNotFoundError(policyId, version);
+      }
+    } else {
+      const list = await this.listPolicyVersions(policyId);
+      snapshot = list.length > 0 ? list[list.length - 1] : null;
+      if (!snapshot) {
+        const active = await this.getPolicy(policyId);
+        if (!active) {
+          throw new PolicyVersionNotFoundError(policyId, 1);
+        }
+        snapshot = createSnapshot(active, active.version || 1, "system", true);
+      }
+    }
+    return {
+      policyId,
+      version: snapshot.version,
+      hash: snapshot.hash ?? computePolicyHash(snapshot.policy),
+      policy: snapshot.policy,
+      evaluatedAt: Date.now(),
+    };
   }
 
   async rollbackPolicy(
@@ -1065,9 +1409,20 @@ export class RedisPolicyStore implements PolicyStore {
     }
     const restored = clonePolicy(target.policy);
     restored.walletId = policyId;
-    const list = await this.listPolicyVersions(policyId);
-    restored.version = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
-    await this.savePolicy(restored, author);
+    await this.withWalletLock(policyId, async () => {
+      const list = await this.listPolicyVersions(policyId);
+      const nextVersion = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
+      restored.version = nextVersion;
+      const snapshot = createSnapshot(restored, nextVersion, author, true);
+      list.push(snapshot);
+      await this.redis.set(
+        this.versionsKey(policyId),
+        JSON.stringify(list.map(serialiseSnapshot)),
+      );
+      const key = `${this.keyPrefix}policy:${policyId}`;
+      await this.redis.set(key, JSON.stringify(restored));
+    });
+    void publishPolicyUpdate(this.redis, policyId, "save");
     emitPolicyAudit({
       action: "rollback",
       policyId,

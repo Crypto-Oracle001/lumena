@@ -285,6 +285,188 @@ describe("InMemoryPolicyStore", () => {
       }),
     ).rejects.toThrow();
   });
+
+  it("appends immutable versioned records with monotonic numbers and content hashes", async () => {
+    const store = new InMemoryPolicyStore();
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [{ type: "max_operations", maxOperations: 3 }],
+      createdAt: new Date(),
+    };
+
+    await store.savePolicy(policy, { author: "alice" });
+    await store.savePolicy(
+      { ...policy, rules: [{ type: "max_operations", maxOperations: 4 }] },
+      { author: "bob" },
+    );
+    await store.savePolicy(
+      { ...policy, rules: [{ type: "max_operations", maxOperations: 5 }] },
+      { author: "carol" },
+    );
+
+    const versions = await store.listPolicyVersions("p1");
+    expect(versions.map((v) => v.version)).toEqual([1, 2, 3]);
+    expect(versions.map((v) => v.author)).toEqual(["alice", "bob", "carol"]);
+
+    for (const version of versions) {
+      expect(typeof version.contentHash).toBe("string");
+      expect(version.contentHash.length).toBeGreaterThan(0);
+    }
+
+    // Identical content produces identical hashes; distinct content produces distinct hashes.
+    expect(versions[0].contentHash).not.toBe(versions[1].contentHash);
+    expect(versions[1].contentHash).not.toBe(versions[2].contentHash);
+
+    const duplicate = await store.savePolicy(
+      { ...policy, rules: [{ type: "max_operations", maxOperations: 5 }] },
+      { author: "dave" },
+    );
+    const afterDuplicate = await store.listPolicyVersions("p1");
+    expect(afterDuplicate).toHaveLength(4);
+    expect(afterDuplicate[3].contentHash).toBe(versions[2].contentHash);
+    expect(duplicate.rules).toEqual([{ type: "max_operations", maxOperations: 5 }]);
+  });
+
+  it("returns immutable snapshots that cannot mutate stored versions", async () => {
+    const store = new InMemoryPolicyStore();
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [{ type: "max_operations", maxOperations: 3 }],
+      createdAt: new Date(),
+    };
+
+    await store.savePolicy(policy, { author: "alice" });
+
+    const versions = await store.listPolicyVersions("p1");
+    const snapshot = versions[0];
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(Object.isFrozen(snapshot.rules)).toBe(true);
+
+    // Attempting to mutate the snapshot must throw in strict mode.
+    expect(() => {
+      (snapshot as { author: string }).author = "mallory";
+    }).toThrow();
+    expect(() => {
+      (snapshot.rules as Array<{ type: string }>).push({ type: "max_operations" });
+    }).toThrow();
+
+    // Mutating the input policy after save must not affect stored state.
+    (policy.rules as Array<{ type: string }>).push({ type: "max_operations" });
+    const reread = await store.listPolicyVersions("p1");
+    expect(reread[0].rules).toEqual([{ type: "max_operations", maxOperations: 3 }]);
+    expect(reread[0].author).toBe("alice");
+  });
+
+  it("rejects attempts to mutate or overwrite an existing version", async () => {
+    const store = new InMemoryPolicyStore();
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [{ type: "max_operations", maxOperations: 3 }],
+      createdAt: new Date(),
+    };
+
+    await store.savePolicy(policy, { author: "alice" });
+    const versions = await store.listPolicyVersions("p1");
+    const original = versions[0];
+
+    const storeWithMutation = store as unknown as {
+      updatePolicyVersion?: (policyId: string, version: number, next: unknown) => Promise<unknown>;
+    };
+    if (typeof storeWithMutation.updatePolicyVersion === "function") {
+      await expect(
+        storeWithMutation.updatePolicyVersion("p1", original.version, {
+          ...original,
+          author: "mallory",
+        }),
+      ).rejects.toThrow();
+    }
+
+    const after = await store.listPolicyVersions("p1");
+    expect(after).toHaveLength(1);
+    expect(after[0].author).toBe("alice");
+    expect(after[0].contentHash).toBe(original.contentHash);
+  });
+
+  it("handles concurrent updates without losing versions or duplicating numbers", async () => {
+    const store = new InMemoryPolicyStore();
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [{ type: "max_operations", maxOperations: 1 }],
+      createdAt: new Date(),
+    };
+
+    await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        store.savePolicy(
+          { ...policy, rules: [{ type: "max_operations", maxOperations: i + 1 }] },
+          { author: `author-${i}` },
+        ),
+      ),
+    );
+
+    const versions = await store.listPolicyVersions("p1");
+    expect(versions).toHaveLength(10);
+    expect(versions.map((v) => v.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const uniqueHashes = new Set(versions.map((v) => v.contentHash));
+    expect(uniqueHashes.size).toBe(10);
+  });
+
+  it("evaluates against historical versions using immutable snapshots", async () => {
+    const store = new InMemoryPolicyStore();
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [{ type: "max_operations", maxOperations: 3 }],
+      createdAt: new Date(),
+    };
+
+    await store.savePolicy(policy, { author: "alice" });
+    await store.savePolicy(
+      { ...policy, rules: [{ type: "max_operations", maxOperations: 10 }] },
+      { author: "bob" },
+    );
+
+    const versions = await store.listPolicyVersions("p1");
+    const historical = versions[0];
+    const current = await store.getPolicy("w1");
+
+    expect(historical.rules).toEqual([{ type: "max_operations", maxOperations: 3 }]);
+    expect(current?.rules).toEqual([{ type: "max_operations", maxOperations: 10 }]);
+
+    // Historical snapshot remains unchanged after later updates.
+    await store.savePolicy(
+      { ...policy, rules: [{ type: "max_operations", maxOperations: 99 }] },
+      { author: "carol" },
+    );
+    const versionsAfter = await store.listPolicyVersions("p1");
+    expect(versionsAfter[0].rules).toEqual([{ type: "max_operations", maxOperations: 3 }]);
+    expect(versionsAfter[0].contentHash).toBe(historical.contentHash);
+  });
+
+  it("treats legacy policies without version metadata as version 1", async () => {
+    const store = new InMemoryPolicyStore();
+    const legacyPolicy: Policy = {
+      id: "legacy-1",
+      walletId: "w-legacy",
+      rules: [{ type: "max_operations", maxOperations: 2 }],
+      createdAt: new Date("2025-01-01T00:00:00.000Z"),
+    };
+
+    await store.savePolicy(legacyPolicy);
+
+    const versions = await store.listPolicyVersions("legacy-1");
+    expect(versions).toHaveLength(1);
+    expect(versions[0].version).toBe(1);
+    expect(versions[0].rules).toEqual(legacyPolicy.rules);
+    expect(typeof versions[0].contentHash).toBe("string");
+
+    const current = await store.getPolicy("w-legacy");
+    expect(current?.rules).toEqual(legacyPolicy.rules);
+  });
 });
 
 describe("RedisPolicyStore", () => {
@@ -655,6 +837,116 @@ describe("FilePolicyStore", () => {
           rules: [{ type: "require_memo", minLength: -1 }],
         }),
       ).rejects.toThrow();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists immutable versioned records with monotonic numbers and content hashes across instances", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lumen-policy-test-"));
+    const filePath = path.join(tmpDir, "policies.json");
+
+    try {
+      const store1 = new FilePolicyStore(filePath);
+      const policy: Policy = {
+        id: "p1",
+        walletId: "w1",
+        rules: [{ type: "max_operations", maxOperations: 3 }],
+        createdAt: new Date(),
+      };
+
+      await store1.savePolicy(policy, { author: "alice" });
+      await store1.savePolicy(
+        { ...policy, rules: [{ type: "max_operations", maxOperations: 4 }] },
+        { author: "bob" },
+      );
+
+      const store2 = new FilePolicyStore(filePath);
+      const versions = await store2.listPolicyVersions("p1");
+      expect(versions.map((v) => v.version)).toEqual([1, 2]);
+      expect(versions.map((v) => v.author)).toEqual(["alice", "bob"]);
+      for (const version of versions) {
+        expect(typeof version.contentHash).toBe("string");
+        expect(version.contentHash.length).toBeGreaterThan(0);
+      }
+      expect(versions[0].contentHash).not.toBe(versions[1].contentHash);
+
+      // Snapshots returned from disk are frozen and immutable.
+      expect(Object.isFrozen(versions[0])).toBe(true);
+      expect(Object.isFrozen(versions[0].rules)).toBe(true);
+      expect(() => {
+        (versions[0] as { author: string }).author = "mallory";
+      }).toThrow();
+
+      // A later instance sees the same hashes (append-only, no rewriting).
+      const store3 = new FilePolicyStore(filePath);
+      const reread = await store3.listPolicyVersions("p1");
+      expect(reread.map((v) => v.contentHash)).toEqual(versions.map((v) => v.contentHash));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles concurrent updates across store instances without losing versions", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lumen-policy-test-"));
+    const filePath = path.join(tmpDir, "policies.json");
+
+    try {
+      const store = new FilePolicyStore(filePath);
+      const policy: Policy = {
+        id: "p1",
+        walletId: "w1",
+        rules: [{ type: "max_operations", maxOperations: 1 }],
+        createdAt: new Date(),
+      };
+
+      await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          store.savePolicy(
+            { ...policy, rules: [{ type: "max_operations", maxOperations: i + 1 }] },
+            { author: `author-${i}` },
+          ),
+        ),
+      );
+
+      const store2 = new FilePolicyStore(filePath);
+      const versions = await store2.listPolicyVersions("p1");
+      expect(versions).toHaveLength(5);
+      expect(versions.map((v) => v.version)).toEqual([1, 2, 3, 4, 5]);
+      expect(new Set(versions.map((v) => v.contentHash)).size).toBe(5);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats legacy policies without version metadata as version 1", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lumen-policy-test-"));
+    const filePath = path.join(tmpDir, "policies.json");
+
+    try {
+      const legacyPolicy: Policy = {
+        id: "legacy-1",
+        walletId: "w-legacy",
+        rules: [{ type: "max_operations", maxOperations: 2 }],
+        createdAt: new Date("2025-01-01T00:00:00.000Z"),
+      };
+
+      // Simulate a pre-versioning file containing only the policy record.
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({ "w-legacy": legacyPolicy }, null, 2),
+        "utf8",
+      );
+
+      const store = new FilePolicyStore(filePath);
+      const current = await store.getPolicy("w-legacy");
+      expect(current?.rules).toEqual(legacyPolicy.rules);
+
+      const versions = await store.listPolicyVersions("legacy-1");
+      expect(versions).toHaveLength(1);
+      expect(versions[0].version).toBe(1);
+      expect(versions[0].rules).toEqual(legacyPolicy.rules);
+      expect(typeof versions[0].contentHash).toBe("string");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

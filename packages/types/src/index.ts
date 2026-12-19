@@ -401,6 +401,108 @@ export type { PolicyVersionMetadata } from "./policy.js";
 export type { PolicyRollbackResult } from "./policy.js";
 
 /**
+ * Structured decision produced for a single rule during a policy dry-run.
+ *
+ * @example
+ * ```ts
+ * const decision: PolicyRuleDecision = {
+ *   ruleType: "spend-limit",
+ *   allowed: false,
+ *   reasonCode: "POLICY_SPEND_LIMIT_EXCEEDED",
+ *   message: "Spend limit exceeded",
+ * };
+ * ```
+ */
+export type { PolicyRuleDecision } from "./policy.js";
+
+/**
+ * Result of a policy dry-run evaluation, containing the overall outcome and
+ * the structured decision for every evaluated rule.
+ *
+ * @example
+ * ```ts
+ * const result: PolicyDryRunResult = {
+ *   allowed: false,
+ *   reasonCode: "POLICY_SPEND_LIMIT_EXCEEDED",
+ *   decisions: [decision],
+ * };
+ * ```
+ */
+export type { PolicyDryRunResult } from "./policy.js";
+
+/**
+ * Options controlling a policy dry-run evaluation.
+ *
+ * @example
+ * ```ts
+ * const options: PolicyDryRunOptions = {
+ *   policyId: "default",
+ *   includePassingRules: true,
+ * };
+ * ```
+ */
+export type { PolicyDryRunOptions } from "./policy.js";
+
+/**
+ * Immutable snapshot of a policy at a specific version, used for evaluation
+ * and auditing.
+ *
+ * @example
+ * ```ts
+ * const snapshot: PolicyEvaluationSnapshot = {
+ *   policyId: "default",
+ *   version: 1,
+ *   policy,
+ *   createdAt: Date.now(),
+ * };
+ * ```
+ */
+export type { PolicyEvaluationSnapshot } from "./policy.js";
+
+/**
+ * Result of creating a new immutable policy version.
+ *
+ * @example
+ * ```ts
+ * const result: PolicyVersionResult = {
+ *   snapshot,
+ *   previousVersion: 1,
+ * };
+ * ```
+ */
+export type { PolicyVersionResult } from "./policy.js";
+
+/**
+ * Summary of the impact of a proposed policy change compared to the current
+ * policy version.
+ *
+ * @example
+ * ```ts
+ * const summary: PolicyImpactSummary = {
+ *   policyId: "default",
+ *   addedRules: ["velocity"],
+ *   removedRules: [],
+ *   changedRules: ["spend-limit"],
+ * };
+ * ```
+ */
+export type { PolicyImpactSummary } from "./policy.js";
+
+/**
+ * Result of previewing a proposed policy change, including the impact summary
+ * and dry-run decisions for sample intents.
+ *
+ * @example
+ * ```ts
+ * const preview: PolicyChangePreview = {
+ *   impact: summary,
+ *   dryRun: dryRunResult,
+ * };
+ * ```
+ */
+export type { PolicyChangePreview } from "./policy.js";
+
+/**
  * A signer capable of signing transactions or payloads.
  *
  * @example
