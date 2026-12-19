@@ -262,7 +262,9 @@ impl Paymaster {
 
         let key = DataKey::Deposit(sponsor.clone(), token.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-        let updated = current + amount;
+        let updated = current
+            .checked_add(amount)
+            .ok_or(PaymasterError::Overflow)?;
         env.storage().persistent().set(&key, &updated);
 
         event_schema::publish(
@@ -314,12 +316,12 @@ impl Paymaster {
             }
         }
 
-        env.storage()
-            .persistent()
-            .set(&deposit_key, &(balance - max_fee));
-        env.storage()
-            .persistent()
-            .set(&spent_key, &(spent + max_fee));
+        let new_balance = balance
+            .checked_sub(max_fee)
+            .ok_or(PaymasterError::Underflow)?;
+
+        env.storage().persistent().set(&deposit_key, &new_balance);
+        env.storage().persistent().set(&spent_key, &new_spent);
 
         event_schema::publish(
             &env,

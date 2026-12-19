@@ -12,7 +12,17 @@ import crypto from 'crypto';
  * Optional expiry: `kid:secret:expiresAt` where `expiresAt` is a unix
  * timestamp in seconds (or an ISO-8601 date). Expired keys are pruned from
  * the set and never used for signing or verification.
+ *
+ * Algorithm pinning: verification only accepts tokens whose header `alg`
+ * exactly matches the configured allowed algorithm (default `HS256`). Tokens
+ * with a missing `alg`, `alg: "none"`, or any other algorithm are rejected
+ * with a `null` result. The allowed algorithm can be configured via
+ * `LUMEN_JWT_ALG` (only `HS256` is currently supported; unsupported values
+ * fall back to `HS256`).
  */
+
+export const DEFAULT_JWT_ALG = 'HS256' as const;
+export type JwtAlgorithm = typeof DEFAULT_JWT_ALG;
 
 export interface JwtKey {
   kid: string;
@@ -26,6 +36,19 @@ export interface JwtKeySet {
   active: JwtKey;
   /** All non-expired keys, active first. */
   keys: JwtKey[];
+  /** Pinned algorithm accepted for signing and verification. */
+  alg?: JwtAlgorithm;
+}
+
+/**
+ * Normalise a configured algorithm value, pinning to `HS256` unless it is
+ * explicitly supported. Unsupported or missing values fall back to `HS256`.
+ */
+export function resolveJwtAlgorithm(raw: string | undefined): JwtAlgorithm {
+  if (raw && raw.trim().toUpperCase() === DEFAULT_JWT_ALG) {
+    return DEFAULT_JWT_ALG;
+  }
+  return DEFAULT_JWT_ALG;
 }
 
 const KID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -95,15 +118,20 @@ export function parseJwtKeySet(raw: string | undefined, nowSeconds = Math.floor(
  * single-secret configuration.
  */
 export function resolveJwtKeySet(env: NodeJS.ProcessEnv = process.env): JwtKeySet | null {
+  const alg = resolveJwtAlgorithm(env.LUMEN_JWT_ALG);
   const fromList = parseJwtKeySet(env.LUMEN_JWT_KEYS);
   if (fromList) {
-    return fromList;
+    return { ...fromList, alg };
   }
   const legacy = env.LUMEN_JWT_SECRET || env.JWT_SECRET;
   if (!legacy) {
     return null;
   }
-  return { active: { kid: 'legacy', secret: legacy }, keys: [{ kid: 'legacy', secret: legacy }] };
+  return {
+    active: { kid: 'legacy', secret: legacy },
+    keys: [{ kid: 'legacy', secret: legacy }],
+    alg,
+  };
 }
 
 function base64UrlEncode(buf: Buffer): string {
@@ -139,7 +167,8 @@ export function signJwt(
   expiresInSeconds: number,
 ): string {
   const issuedAt = Math.floor(Date.now() / 1000);
-  const header = { alg: 'HS256', typ: 'JWT', kid: keySet.active.kid };
+  const alg = keySet.alg ?? DEFAULT_JWT_ALG;
+  const header = { alg, typ: 'JWT', kid: keySet.active.kid };
   const headerB64 = base64UrlEncode(Buffer.from(JSON.stringify(header), 'utf8'));
   const payloadB64 = base64UrlEncode(
     Buffer.from(JSON.stringify({ ...payload, iat: issuedAt, exp: issuedAt + expiresInSeconds }), 'utf8'),
@@ -169,7 +198,8 @@ export function verifyJwtWithKeySet(
   } catch {
     return null;
   }
-  if (!header || header.alg !== 'HS256') {
+  const expectedAlg = keySet.alg ?? DEFAULT_JWT_ALG;
+  if (!header || typeof header.alg !== 'string' || header.alg !== expectedAlg) {
     return null;
   }
 
@@ -205,7 +235,8 @@ export function verifyJwtWithKeySet(
  * JWKS-style public description of the key set (no secrets).
  */
 export function toJwks(keySet: JwtKeySet): { keys: Array<{ kid: string; alg: string; kty: string; use: string }> } {
+  const alg = keySet.alg ?? DEFAULT_JWT_ALG;
   return {
-    keys: keySet.keys.map((key) => ({ kid: key.kid, alg: 'HS256', kty: 'oct', use: 'sig' })),
+    keys: keySet.keys.map((key) => ({ kid: key.kid, alg, kty: 'oct', use: 'sig' })),
   };
 }

@@ -33,6 +33,27 @@ export class FraudError extends PolicyError {
   }
 }
 
+export type WalletAuthorizationErrorDetails = {
+  walletId?: string;
+  requiredScope?: string;
+  reason?: string;
+};
+
+export class WalletAuthorizationError extends PolicyError {
+  details?: WalletAuthorizationErrorDetails;
+
+  constructor(
+    message: string,
+    code = "WALLET_UNAUTHORIZED",
+    details?: WalletAuthorizationErrorDetails,
+    statusCode = 403
+  ) {
+    super(message, statusCode, code);
+    this.name = "WalletAuthorizationError";
+    this.details = details;
+  }
+}
+
 export class StellarError extends Error {
   statusCode: number;
 

@@ -30,6 +30,11 @@ unimplemented = "deny"
 
 # Soroban charges deployment fees proportional to WASM size, so release
 # builds are tuned for the smallest possible binary.
+#
+# `overflow-checks = true` is intentionally kept enabled in release builds:
+# contracts perform i128 deposit and spend accounting, and silent wrapping
+# would corrupt balances. Overflow/underflow must trap (or be handled via
+# checked_* arithmetic) rather than wrap, even in production WASM.
 [profile.release]
 opt-level = "z"
 overflow-checks = true
