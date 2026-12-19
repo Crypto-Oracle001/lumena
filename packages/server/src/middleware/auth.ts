@@ -235,11 +235,23 @@ export interface AuthMiddlewareOpts {
   networkRegistry?: NetworkRegistry;
   /** Explicit legacy fallback network config (defaults to env-derived). */
   fallbackNetwork?: NetworkConfig;
-  /** CSRF / Origin configuration for cookie-authenticated sessions. */
-  csrf?: CsrfConfig;
-  /** Shorthand for `csrf.trustedOrigins`. */
-  trustedOrigins?: string[];
+  /**
+   * Pinned JWT signing algorithm accepted during verification. Defaults to
+   * `"HS256"` (backwards compatible). Tokens whose header `alg` does not match
+   * this value — including `"none"` — are rejected.
+   */
+  jwtAlgorithm?: JwtAlgorithm;
 }
+
+/**
+ * Signing algorithms accepted for JWT verification. Only HMAC-SHA256 is
+ * supported today; the union is intentionally narrow so `"none"` and other
+ * unverified algorithms can never be configured.
+ */
+export type JwtAlgorithm = "HS256";
+
+/** Default pinned JWT signing algorithm. */
+export const DEFAULT_JWT_ALGORITHM: JwtAlgorithm = "HS256";
 
 /**
  * Hash a presented API key with SHA-256 (hex) for lookup against stored hashes.
@@ -412,13 +424,16 @@ function resolveMaxLifetime(max: number | undefined): number {
 }
 
 /**
- * Verify an HS256 JWT against a single secret and return its decoded payload,
- * or null if invalid. Enforces maximum lifetime and bounded clock skew.
+ * Verify a JWT and return its decoded payload, or null if invalid.
+ *
+ * The accepted signing algorithm is pinned via `algorithm` (defaults to
+ * `"HS256"`). Tokens whose header `alg` is missing, `"none"`, or otherwise
+ * mismatched are rejected before any signature work is performed.
  */
-function verifyJwtWithSecret(
+function verifyJwt(
   token: string,
   secret: string,
-  opts: VerifyJwtOpts = {},
+  algorithm: JwtAlgorithm = DEFAULT_JWT_ALGORITHM,
 ): JwtPayload | null {
   const parts = token.split(".");
   if (parts.length !== 3) {
@@ -433,7 +448,7 @@ function verifyJwtWithSecret(
     return null;
   }
 
-  if (!header || header.alg !== "HS256") {
+  if (!header || typeof header.alg !== "string" || header.alg !== algorithm) {
     return null;
   }
 
@@ -672,12 +687,9 @@ export function apiKeyAuth(opts: AuthMiddlewareOpts = {}) {
         ? authHeader.substring(7)
         : undefined;
 
-    // Attempt JWT verification when a bearer token is present and a key set or
-    // secret is configured. The key set takes precedence over the legacy secret.
-    if (bearerKey && (jwtKeySet || jwtSecret) && looksLikeJwt(bearerKey)) {
-      const payload = jwtKeySet
-        ? verifyJwtWithKeySet(bearerKey, jwtKeySet)
-        : verifyJwt(bearerKey, jwtSecret as string);
+    // Attempt JWT verification when a bearer token is present and a secret is configured.
+    if (bearerKey && jwtSecret && looksLikeJwt(bearerKey)) {
+      const payload = verifyJwt(bearerKey, jwtSecret, opts.jwtAlgorithm ?? DEFAULT_JWT_ALGORITHM);
       if (payload) {
         const user = extractUser(payload);
         if (user) {
@@ -748,6 +760,97 @@ export function apiKeyAuth(opts: AuthMiddlewareOpts = {}) {
     }
 
     next();
+  };
+}
+
+/**
+ * Options for {@link requireWalletAuthorization}.
+ */
+export interface WalletAuthorizationOpts {
+  /**
+   * Name of the route parameter holding the wallet address. Defaults to
+   * `"wallet"`. The value is read from `req.params[param]`.
+   */
+  param?: string;
+  /**
+   * Optional resolver mapping the authenticated principal to the wallet
+   * addresses it is authorized to act on. When omitted, the middleware falls
+   * back to the tenant's own wallet binding (`req.tenant.id` matching the
+   * wallet address) and, failing that, rejects the request.
+   */
+  resolveWallets?: (req: Request) => readonly string[] | undefined;
+  /**
+   * When true (default), an unauthenticated request (no `req.user` and no
+   * `req.tenant`) is rejected with 401. When false, unauthenticated requests
+   * pass through so the route can apply its own policy.
+   */
+  requireAuth?: boolean;
+}
+
+/**
+ * Extract the wallet address targeted by the request from the configured
+ * route parameter.
+ */
+function extractWalletAddress(req: Request, param: string): string | undefined {
+  const params = (req.params ?? {}) as Record<string, unknown>;
+  const raw = params[param];
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Per-wallet authorization middleware.
+ *
+ * Ensures the authenticated principal is allowed to act on the wallet address
+ * named in the route (default param `wallet`). Failure semantics:
+ *
+ * - Missing/empty wallet parameter → 400 (`ValidationError`).
+ * - Unauthenticated request (no `req.user` and no `req.tenant`) → 401, unless
+ *   `requireAuth` is explicitly `false`.
+ * - Authenticated principal not authorized for the wallet → 403.
+ *
+ * Authorization sources, in order:
+ * 1. `opts.resolveWallets(req)` when provided.
+ * 2. `req.tenant.id` when it equals the wallet address (tenant-bound wallet).
+ * 3. `req.user.id` when it equals the wallet address (self-owned wallet).
+ */
+export function requireWalletAuthorization(opts: WalletAuthorizationOpts = {}) {
+  const param = opts.param ?? "wallet";
+  const requireAuth = opts.requireAuth ?? true;
+
+  return (req: Request, _res: Response, next: NextFunction) => {
+    const wallet = extractWalletAddress(req, param);
+    if (!wallet) {
+      return next(
+        new ValidationError(`Bad Request: missing wallet parameter '${param}'`, undefined, 400),
+      );
+    }
+
+    const principal = req.user ?? req.tenant;
+    if (!principal) {
+      if (!requireAuth) {
+        return next();
+      }
+      return next(
+        new ValidationError("Unauthorized: authentication required for wallet access", undefined, 401),
+      );
+    }
+
+    const resolved = opts.resolveWallets?.(req);
+    const allowed: readonly string[] = resolved ?? [req.tenant?.id, req.user?.id].filter(
+      (v): v is string => typeof v === "string" && v.length > 0,
+    );
+
+    if (!allowed.includes(wallet)) {
+      return next(
+        new ValidationError("Forbidden: not authorized for this wallet", undefined, 403),
+      );
+    }
+
+    return next();
   };
 }
 

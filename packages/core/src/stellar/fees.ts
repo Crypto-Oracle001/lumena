@@ -21,7 +21,86 @@ import {
   Transaction,
   FeeBumpTransaction,
   Keypair,
+  Networks,
 } from '@stellar/stellar-sdk';
+
+// ---------------------------------------------------------------------------
+// Operation-count limits (Issue #638)
+// ---------------------------------------------------------------------------
+
+/**
+ * Maximum number of operations permitted in a single Stellar transaction.
+ * The fee-bump envelope itself counts as one operation, so an inner
+ * transaction may contain at most `MAX_OPERATIONS - 1` operations.
+ */
+export const MAX_OPERATIONS = 100;
+
+/**
+ * Maximum number of operations permitted in the inner transaction of a
+ * fee-bump transaction (the fee-bump envelope consumes one operation slot).
+ */
+export const MAX_INNER_OPERATIONS = MAX_OPERATIONS - 1;
+
+/**
+ * Error thrown when a submitted transaction violates an operation-count or
+ * fee-bump invariant. Extends `Error` with a machine-readable `code` so
+ * callers can branch on the failure reason without string matching.
+ */
+export class TransactionValidationError extends Error {
+  /** Machine-readable error code. */
+  public readonly code: TransactionValidationErrorCode;
+  /** Optional structured details about the violation. */
+  public readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: TransactionValidationErrorCode,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'TransactionValidationError';
+    this.code = code;
+    this.details = details;
+    // Restore prototype chain for instanceof checks when targeting ES5.
+    Object.setPrototypeOf(this, TransactionValidationError.prototype);
+  }
+}
+
+/** Machine-readable codes for transaction validation failures. */
+export type TransactionValidationErrorCode =
+  | 'INVALID_OPERATION_COUNT'
+  | 'OPERATION_COUNT_EXCEEDED'
+  | 'INVALID_INNER_TRANSACTION'
+  | 'NETWORK_PASSPHRASE_MISMATCH'
+  | 'FEE_OUT_OF_BOUNDS'
+  | 'INVALID_FEE_PAYER';
+
+/**
+ * Validates that an operation count is a positive integer within the
+ * protocol maximum. Throws a `TransactionValidationError` otherwise.
+ *
+ * @param operationCount - Number of operations to validate.
+ * @param max - Inclusive maximum allowed (defaults to `MAX_OPERATIONS`).
+ */
+export function validateOperationCount(
+  operationCount: number,
+  max: number = MAX_OPERATIONS,
+): void {
+  if (!Number.isInteger(operationCount) || operationCount < 1) {
+    throw new TransactionValidationError(
+      'INVALID_OPERATION_COUNT',
+      `Operation count must be a positive integer, received ${String(operationCount)}`,
+      { operationCount },
+    );
+  }
+  if (operationCount > max) {
+    throw new TransactionValidationError(
+      'OPERATION_COUNT_EXCEEDED',
+      `Operation count ${operationCount} exceeds maximum of ${max}`,
+      { operationCount, max },
+    );
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -187,8 +266,20 @@ export interface DynamicFeeBumpOpts {
   /**
    * Number of operations in the inner transaction (used to scale the total fee).
    * Defaults to 1 when not provided; provide the correct count for accurate scaling.
+   * Must be a positive integer and, together with the fee-bump envelope, must
+   * not exceed `MAX_OPERATIONS`.
    */
   innerOperationCount?: number;
+  /**
+   * Optional hard cap on the total fee (in stroops) of the fee-bump envelope.
+   * When provided, the computed total fee must not exceed this value.
+   */
+  maxTotalFeeStroops?: number;
+  /**
+   * Optional minimum total fee (in stroops) of the fee-bump envelope.
+   * Defaults to the network minimum (100 stroops per operation).
+   */
+  minTotalFeeStroops?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -409,13 +500,65 @@ export function estimateFeeBumpBid(
 export async function buildDynamicFeeBump(
   opts: DynamicFeeBumpOpts,
 ): Promise<FeeBumpTransaction> {
+  // -------------------------------------------------------------------------
+  // Validate fee-bump invariants before doing any network work or signing.
+  // -------------------------------------------------------------------------
+  validateFeeBumpInvariants(opts);
+
   const estimator = new FeeEstimator(opts.estimatorOptions);
   const estimate  = await estimator.estimate();
 
   // The fee-bump base fee is per-operation of the INNER transaction plus one
   // operation for the fee-bump envelope itself.
-  const opCount    = (opts.innerOperationCount ?? 1) + 1;
-  const totalFee   = (estimate.recommendedFeeStroops * opCount).toString();
+  const innerOpCount = opts.innerOperationCount ?? opts.innerTransaction.operations.length;
+  const opCount      = innerOpCount + 1;
+
+  // Re-validate the combined operation count (inner + envelope).
+  validateOperationCount(opCount, MAX_OPERATIONS);
+
+  const totalFeeStroops = estimate.recommendedFeeStroops * opCount;
+
+  // Enforce optional fee bounds on the total fee.
+  const minTotalFee = opts.minTotalFeeStroops ?? 0;
+  if (!Number.isFinite(minTotalFee) || minTotalFee < 0) {
+    throw new TransactionValidationError(
+      'FEE_OUT_OF_BOUNDS',
+      `minTotalFeeStroops must be a finite number >= 0, received ${String(opts.minTotalFeeStroops)}`,
+      { minTotalFeeStroops: opts.minTotalFeeStroops },
+    );
+  }
+  if (opts.maxTotalFeeStroops !== undefined) {
+    if (!Number.isFinite(opts.maxTotalFeeStroops) || opts.maxTotalFeeStroops < 0) {
+      throw new TransactionValidationError(
+        'FEE_OUT_OF_BOUNDS',
+        `maxTotalFeeStroops must be a finite number >= 0, received ${String(opts.maxTotalFeeStroops)}`,
+        { maxTotalFeeStroops: opts.maxTotalFeeStroops },
+      );
+    }
+    if (opts.maxTotalFeeStroops < minTotalFee) {
+      throw new TransactionValidationError(
+        'FEE_OUT_OF_BOUNDS',
+        'maxTotalFeeStroops must be >= minTotalFeeStroops',
+        { minTotalFeeStroops: minTotalFee, maxTotalFeeStroops: opts.maxTotalFeeStroops },
+      );
+    }
+    if (totalFeeStroops > opts.maxTotalFeeStroops) {
+      throw new TransactionValidationError(
+        'FEE_OUT_OF_BOUNDS',
+        `Computed total fee ${totalFeeStroops} exceeds maxTotalFeeStroops ${opts.maxTotalFeeStroops}`,
+        { totalFeeStroops, maxTotalFeeStroops: opts.maxTotalFeeStroops },
+      );
+    }
+  }
+  if (totalFeeStroops < minTotalFee) {
+    throw new TransactionValidationError(
+      'FEE_OUT_OF_BOUNDS',
+      `Computed total fee ${totalFeeStroops} is below minTotalFeeStroops ${minTotalFee}`,
+      { totalFeeStroops, minTotalFeeStroops: minTotalFee },
+    );
+  }
+
+  const totalFee = totalFeeStroops.toString();
 
   const feeBump = TransactionBuilder.buildFeeBumpTransaction(
     opts.feePayerKeypair,
@@ -427,6 +570,80 @@ export async function buildDynamicFeeBump(
   feeBump.sign(opts.feePayerKeypair);
 
   return feeBump;
+}
+
+/**
+ * Validates the inner/outer transaction invariants for a fee-bump build.
+ *
+ * Checks:
+ *  - `feePayerKeypair` is a valid Keypair instance.
+ *  - `innerTransaction` is a valid Transaction instance.
+ *  - `networkPassphrase` is a non-empty string matching the inner
+ *    transaction's network passphrase.
+ *  - The inner transaction's operation count is within `MAX_INNER_OPERATIONS`.
+ *  - When `innerOperationCount` is provided, it matches the inner
+ *    transaction's actual operation count.
+ *
+ * Throws a `TransactionValidationError` on any violation.
+ */
+export function validateFeeBumpInvariants(opts: DynamicFeeBumpOpts): void {
+  if (!opts || typeof opts !== 'object') {
+    throw new TransactionValidationError(
+      'INVALID_INNER_TRANSACTION',
+      'Fee-bump options must be an object',
+    );
+  }
+
+  if (!(opts.feePayerKeypair instanceof Keypair)) {
+    throw new TransactionValidationError(
+      'INVALID_FEE_PAYER',
+      'feePayerKeypair must be a valid Keypair instance',
+    );
+  }
+
+  if (!(opts.innerTransaction instanceof Transaction)) {
+    throw new TransactionValidationError(
+      'INVALID_INNER_TRANSACTION',
+      'innerTransaction must be a valid Transaction instance',
+    );
+  }
+
+  if (typeof opts.networkPassphrase !== 'string' || opts.networkPassphrase.length === 0) {
+    throw new TransactionValidationError(
+      'NETWORK_PASSPHRASE_MISMATCH',
+      'networkPassphrase must be a non-empty string',
+    );
+  }
+
+  // Verify the inner transaction was built for the same network.
+  const innerNetwork = opts.innerTransaction.networkPassphrase;
+  if (innerNetwork && innerNetwork !== opts.networkPassphrase) {
+    throw new TransactionValidationError(
+      'NETWORK_PASSPHRASE_MISMATCH',
+      'innerTransaction network passphrase does not match networkPassphrase',
+      { innerNetwork, networkPassphrase: opts.networkPassphrase },
+    );
+  }
+
+  const innerOps = opts.innerTransaction.operations.length;
+  validateOperationCount(innerOps, MAX_INNER_OPERATIONS);
+
+  if (opts.innerOperationCount !== undefined) {
+    if (!Number.isInteger(opts.innerOperationCount) || opts.innerOperationCount < 1) {
+      throw new TransactionValidationError(
+        'INVALID_OPERATION_COUNT',
+        `innerOperationCount must be a positive integer, received ${String(opts.innerOperationCount)}`,
+        { innerOperationCount: opts.innerOperationCount },
+      );
+    }
+    if (opts.innerOperationCount !== innerOps) {
+      throw new TransactionValidationError(
+        'INVALID_OPERATION_COUNT',
+        `innerOperationCount (${opts.innerOperationCount}) does not match innerTransaction operations (${innerOps})`,
+        { innerOperationCount: opts.innerOperationCount, actualOperations: innerOps },
+      );
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

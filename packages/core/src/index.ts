@@ -28,8 +28,13 @@ export {
 export {
   buildFeeBump,
   buildTransaction,
+  MAX_OPERATIONS,
+  validateOperationCount,
+  validateFeeBumpTransaction,
   type BuildFeeBumpOpts,
   type BuildTransactionOpts,
+  type OperationCountValidationResult,
+  type FeeBumpValidationResult,
 } from "./stellar/transaction.js";
 export {
   parseResultCodes,

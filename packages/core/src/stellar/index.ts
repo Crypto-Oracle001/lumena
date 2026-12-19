@@ -11,6 +11,56 @@ import {
 
 import { TESTNET } from '../networks.js';
 
+/**
+ * Maximum number of operations allowed in a single Stellar transaction.
+ *
+ * Stellar enforces a protocol-level limit of 100 operations per transaction.
+ * Transactions exceeding this limit are rejected by the network.
+ *
+ * @example
+ * ```ts
+ * if (operations.length > MAX_OPERATIONS) {
+ *   throw new MaxOperationsExceededError(operations.length);
+ * }
+ * ```
+ */
+export const MAX_OPERATIONS = 100;
+
+/**
+ * Error thrown when a transaction contains more operations than the Stellar
+ * protocol allows.
+ *
+ * @example
+ * ```ts
+ * try {
+ *   await client.buildTransaction(source, operations);
+ * } catch (err) {
+ *   if (err instanceof MaxOperationsExceededError) {
+ *     console.error(`Too many operations: ${err.actual} > ${err.max}`);
+ *   }
+ * }
+ * ```
+ */
+export class MaxOperationsExceededError extends Error {
+  /**
+   * The maximum number of operations permitted.
+   */
+  public readonly max: number;
+  /**
+   * The number of operations that were supplied.
+   */
+  public readonly actual: number;
+
+  constructor(actual: number, max: number = MAX_OPERATIONS) {
+    super(
+      `Transaction contains ${actual} operations, exceeding the maximum of ${max}`,
+    );
+    this.name = 'MaxOperationsExceededError';
+    this.max = max;
+    this.actual = actual;
+  }
+}
+
 export interface SequenceNumberCacheOptions {
   /**
    * Time-to-live for cached sequence numbers in milliseconds.
@@ -225,6 +275,8 @@ export class StellarClient {
    * @param options.fee - The base fee per operation. Defaults to the network base fee.
    * @param options.networkPassphrase - The network passphrase. Defaults to testnet.
    * @returns A configured {@link TransactionBuilder} ready to be built and signed.
+   * @throws {MaxOperationsExceededError} If `operations` contains more than
+   *   {@link MAX_OPERATIONS} entries.
    *
    * @example
    * ```ts
@@ -240,6 +292,10 @@ export class StellarClient {
     operations: Operation[],
     options: { memo?: Memo; fee?: string; networkPassphrase?: string } = {},
   ): Promise<TransactionBuilder> {
+    if (operations.length > MAX_OPERATIONS) {
+      throw new MaxOperationsExceededError(operations.length);
+    }
+
     const sequence = await this.getSequenceNumber(sourceAccountId);
     const account = new Account(sourceAccountId, sequence);
 

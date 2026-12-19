@@ -216,8 +216,24 @@ export const openApiSpec = {
                     description: "Stellar public key address of the originating wallet.",
                     example: "GAD7654...",
                   },
+                  transactionHash: {
+                    type: "string",
+                    description:
+                      "Hex-encoded SHA-256 hash of the transaction the approval is bound to. " +
+                      "The server recomputes the hash from the submitted xdr and rejects the " +
+                      "request with 422 (code APPROVAL_BINDING_MISMATCH) when it does not match.",
+                    example: "7f3b0c...",
+                  },
+                  networkPassphrase: {
+                    type: "string",
+                    description:
+                      "Stellar network passphrase the approval is bound to. Must match the " +
+                      "network the server is configured to co-sign for; a mismatch is rejected " +
+                      "with 422 (code APPROVAL_BINDING_MISMATCH).",
+                    example: "Test SDF Network ; September 2015",
+                  },
                 },
-                required: ["xdr", "walletAddress"],
+                required: ["xdr", "walletAddress", "transactionHash", "networkPassphrase"],
               },
             },
           },
@@ -276,8 +292,13 @@ export const openApiSpec = {
           },
           "422": {
             description:
-              "Soroban simulation failed or the simulated resource fee exceeds the configured policy. " +
-              "The transaction is not co-signed. The response includes the simulation summary and a machine-readable reason.",
+              "The transaction failed a structural or security validation check and is not co-signed. " +
+              "code is SIMULATION_FAILED or RESOURCE_FEE_EXCEEDED when Soroban simulation failed or " +
+              "the simulated resource fee exceeds the configured policy; MAX_OPERATIONS_EXCEEDED " +
+              "when the transaction contains more operations than the configured maximum " +
+              "(see the maxOperations setting); APPROVAL_BINDING_MISMATCH when the supplied " +
+              "transactionHash or networkPassphrase does not match the submitted transaction or " +
+              "the server's configured network.",
             content: {
               "application/json": {
                 schema: {
@@ -286,7 +307,12 @@ export const openApiSpec = {
                     error: { type: "string", example: "Soroban simulation failed" },
                     code: {
                       type: "string",
-                      enum: ["SIMULATION_FAILED", "RESOURCE_FEE_EXCEEDED"],
+                      enum: [
+                        "SIMULATION_FAILED",
+                        "RESOURCE_FEE_EXCEEDED",
+                        "MAX_OPERATIONS_EXCEEDED",
+                        "APPROVAL_BINDING_MISMATCH",
+                      ],
                       example: "SIMULATION_FAILED",
                     },
                     reasonCode: { $ref: "#/components/schemas/PolicyEvaluationReasonCode" },
@@ -338,8 +364,27 @@ export const openApiSpec = {
                           description: "Stellar public key address of the originating wallet.",
                           example: "GAD7654...",
                         },
+                        transactionHash: {
+                          type: "string",
+                          description:
+                            "Hex-encoded SHA-256 hash of the transaction the approval is bound to. " +
+                            "Mismatches are reported per item with code APPROVAL_BINDING_MISMATCH.",
+                          example: "7f3b0c...",
+                        },
+                        networkPassphrase: {
+                          type: "string",
+                          description:
+                            "Stellar network passphrase the approval is bound to. Mismatches are " +
+                            "reported per item with code APPROVAL_BINDING_MISMATCH.",
+                          example: "Test SDF Network ; September 2015",
+                        },
                       },
-                      required: ["xdr", "walletAddress"],
+                      required: [
+                        "xdr",
+                        "walletAddress",
+                        "transactionHash",
+                        "networkPassphrase",
+                      ],
                     },
                   },
                 },
@@ -379,7 +424,9 @@ export const openApiSpec = {
                           },
                           code: {
                             type: "string",
-                            description: "Machine-readable error code when not approved.",
+                            description:
+                              "Machine-readable error code when not approved, including " +
+                              "MAX_OPERATIONS_EXCEEDED and APPROVAL_BINDING_MISMATCH.",
                             example: "POLICY_DENIED",
                           },
                           reasonCode: {
@@ -734,7 +781,14 @@ export const openApiSpec = {
           "Wraps a transaction envelope in a FeeBumpTransaction signed by the fee sponsor account. " +
           "When multiple sponsor accounts are configured, the sponsor account is selected by the " +
           "optional network and workload parameters (see the sponsor account selection rules below); " +
-          "if neither is supplied the default sponsor account for the request's network is used.",
+          "if neither is supplied the default sponsor account for the request's network is used. " +
+          "The inner transaction is validated before wrapping: it must not already be a fee-bump " +
+          "transaction, must have at least one operation and no more than the configured maximum " +
+          "operation count, must have a valid fee and sequence number, and its source account " +
+          "must be a valid Stellar public key. Outer fee-bump invariants (fee must cover the " +
+          "inner fee, maxFee must be at least the fee, and the sponsor account must differ from " +
+          "the inner source account) are also enforced. Violations return 400 with a " +
+          "machine-readable code (see the response schema).",
         requestBody: {
           required: true,
           content: {
@@ -794,7 +848,41 @@ export const openApiSpec = {
           "400": {
             description:
               "Invalid request validation error, including an unknown network or workload " +
-              "identifier that does not match any configured sponsor account",
+              "identifier that does not match any configured sponsor account, or a fee-bump " +
+              "invariant violation. code is one of INNER_ALREADY_FEE_BUMP, " +
+              "INNER_NO_OPERATIONS, MAX_OPERATIONS_EXCEEDED, INNER_INVALID_FEE, " +
+              "INNER_INVALID_SEQUENCE, INNER_INVALID_SOURCE, OUTER_FEE_TOO_LOW, " +
+              "OUTER_MAX_FEE_TOO_LOW, or OUTER_SPONSOR_EQUALS_INNER_SOURCE.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Invalid fee-bump transaction" },
+                    code: {
+                      type: "string",
+                      enum: [
+                        "INNER_ALREADY_FEE_BUMP",
+                        "INNER_NO_OPERATIONS",
+                        "MAX_OPERATIONS_EXCEEDED",
+                        "INNER_INVALID_FEE",
+                        "INNER_INVALID_SEQUENCE",
+                        "INNER_INVALID_SOURCE",
+                        "OUTER_FEE_TOO_LOW",
+                        "OUTER_MAX_FEE_TOO_LOW",
+                        "OUTER_SPONSOR_EQUALS_INNER_SOURCE",
+                      ],
+                      example: "MAX_OPERATIONS_EXCEEDED",
+                    },
+                    reason: {
+                      type: "string",
+                      description: "Human-readable explanation of the invariant violation.",
+                    },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
           },
           "401": { description: "Missing or invalid tenant API key" },
           "429": { $ref: "#/components/responses/QuotaExceeded" },
@@ -864,7 +952,39 @@ export const openApiSpec = {
           },
           "400": {
             description:
-              "Invalid request validation error, including an unknown network or workload identifier",
+              "Invalid request validation error, including an unknown network or workload " +
+              "identifier, or a fee-bump invariant violation (see POST /fee-bump for the " +
+              "list of codes, including MAX_OPERATIONS_EXCEEDED).",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Invalid fee-bump transaction" },
+                    code: {
+                      type: "string",
+                      enum: [
+                        "INNER_ALREADY_FEE_BUMP",
+                        "INNER_NO_OPERATIONS",
+                        "MAX_OPERATIONS_EXCEEDED",
+                        "INNER_INVALID_FEE",
+                        "INNER_INVALID_SEQUENCE",
+                        "INNER_INVALID_SOURCE",
+                        "OUTER_FEE_TOO_LOW",
+                        "OUTER_MAX_FEE_TOO_LOW",
+                        "OUTER_SPONSOR_EQUALS_INNER_SOURCE",
+                      ],
+                      example: "MAX_OPERATIONS_EXCEEDED",
+                    },
+                    reason: {
+                      type: "string",
+                      description: "Human-readable explanation of the invariant violation.",
+                    },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
           },
           "401": { description: "Missing or invalid tenant API key" },
           "429": { $ref: "#/components/responses/QuotaExceeded" },

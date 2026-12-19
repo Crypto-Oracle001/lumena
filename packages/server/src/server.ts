@@ -74,7 +74,7 @@ import {
 } from "./validation.js";
 import swaggerUi from "swagger-ui-express";
 import { openApiSpec } from "./openapi.js";
-import { ValidationError, PolicyError, errorHandler, wrapHandler } from "./errors.js";
+import { ValidationError, PolicyError, AuthorizationError, errorHandler, wrapHandler } from "./errors.js";
 import { logger, httpLogger } from "./logger.js";
 import {
   register,
@@ -287,29 +287,21 @@ export interface ServerOpts {
    */
   sep10?: Sep10Config;
   /**
-   * #634 — JWT signing-key rotation configuration. Keys are identified by
-   * `kid`; tokens signed with a retired key are rejected once it is removed
-   * from the key set. When omitted, a single key is derived from
-   * `JWT_SECRET` (legacy behaviour).
+   * #632 — per-wallet authorization. When enabled, wallet-scoped routes verify
+   * that the authenticated principal (tenant or RBAC user) is authorized for
+   * the target wallet address before performing any work.
+   *
+   * Authorization is granted when any of the following hold:
+   * - the principal has an admin-level role (`admin`) or the `wallets:admin`
+   *   permission;
+   * - the principal's tenant record lists the wallet in `allowedWallets`;
+   * - the principal's tenant id equals the wallet address (self-owned wallet).
+   *
+   * When no principal is present (e.g. legacy single API key mode with no
+   * tenant store and no RBAC), checks are skipped for backwards compatibility.
+   * Defaults to `true`.
    */
-  jwtKeySet?: JwtKeySet | JwtKeySetOptions;
-  /**
-   * #635 — Maximum accepted JWT lifetime (seconds). Tokens whose `exp - iat`
-   * exceeds this bound are rejected. Defaults to `JWT_MAX_LIFETIME_SECONDS`
-   * or 3600.
-   */
-  jwtMaxLifetimeSeconds?: number;
-  /**
-   * #635 — Maximum tolerated clock skew (seconds) when validating `nbf`/`exp`.
-   * Bounded to a small maximum. Defaults to `JWT_CLOCK_SKEW_SECONDS` or 30.
-   */
-  jwtClockSkewSeconds?: number;
-  /**
-   * #636 — CSRF and Origin enforcement for cookie-authenticated sessions.
-   * When omitted, defaults are derived from the CORS allowlist and
-   * `CSRF_ORIGINS`/`CSRF_ENABLED` environment variables.
-   */
-  csrf?: CsrfOriginOptions;
+  walletAuthorization?: boolean;
   /**
    * #519 — multi-network registry. When provided, each tenant/API key resolves
    * to its own Horizon/RPC/passphrase/sponsor configuration so a single
@@ -853,6 +845,45 @@ return 1
   });
   app.use(csrfMiddleware);
 
+  // #632 — per-wallet authorization. Verifies the authenticated principal is
+  // allowed to act on the target wallet address. Returns 403 on failure.
+  const walletAuthorizationEnabled = opts.walletAuthorization ?? true;
+
+  const isAuthorizedForWallet = (req: Request, walletAddress: string): boolean => {
+    if (!walletAuthorizationEnabled) return true;
+
+    const tenant = req.tenant as
+      | { id?: string; allowedWallets?: string[]; role?: string }
+      | undefined;
+    const user = (req as Request & { user?: { id?: string; role?: string; wallets?: string[] } })
+      .user;
+
+    // No authenticated principal (legacy API key mode) — skip the check.
+    if (!tenant && !user) return true;
+
+    const role = user?.role ?? tenant?.role;
+    if (role === "admin") return true;
+
+    const allowedWallets = [
+      ...(tenant?.allowedWallets ?? []),
+      ...(user?.wallets ?? []),
+    ];
+    if (allowedWallets.includes(walletAddress)) return true;
+
+    if (tenant?.id && tenant.id === walletAddress) return true;
+    if (user?.id && user.id === walletAddress) return true;
+
+    return false;
+  };
+
+  const requireWalletAuthorization = (walletAddress: string, req: Request): void => {
+    if (!isAuthorizedForWallet(req, walletAddress)) {
+      throw new AuthorizationError(
+        `Principal is not authorized to access wallet ${walletAddress}`,
+      );
+    }
+  };
+
   app.use("/docs", swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
   // #235 — SEP-10 web authentication (challenge + token issuance).
@@ -993,6 +1024,10 @@ return 1
         throw new ValidationError(`wallet must be a valid Stellar public key: ${invalid}`);
       }
 
+      for (const address of addresses) {
+        requireWalletAuthorization(address, req);
+      }
+
       res.json(await sponsorReserveService.getReport(addresses));
     }),
   );
@@ -1024,6 +1059,10 @@ return 1
         throw new ValidationError(`wallet must be a valid Stellar public key: ${invalid}`);
       }
 
+      for (const address of addresses) {
+        requireWalletAuthorization(address, req);
+      }
+
       try {
         res.json(await sponsorReserveService.getExposureReport(addresses));
       } catch (error) {
@@ -1049,6 +1088,7 @@ return 1
           cosignRequestsTotal.inc({ status: "rejected" });
           throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
         }
+        requireWalletAuthorization(parsed.data.walletAddress, req);
 
         // #519 — resolve the tenant's network so the passphrase used to parse
         // and hash the transaction matches the network it was built for.
@@ -1114,6 +1154,9 @@ return 1
       if (!parsed.success) {
         throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
       }
+      for (const transaction of parsed.data.transactions) {
+        requireWalletAuthorization(transaction.walletAddress, req);
+      }
 
       const { config: requestNetwork } = resolveNetworkForRequest(req);
       const results = await cosignerService.cosignBatch(parsed.data.transactions);
@@ -1153,6 +1196,9 @@ return 1
       const parsed = CosignAuthEntryRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+      if (parsed.data.walletAddress) {
+        requireWalletAuthorization(parsed.data.walletAddress, req);
       }
 
       const result = await cosignerService.cosignAuthEntry(parsed.data);
@@ -1205,7 +1251,9 @@ return 1
   );
 
   app.get("/policy/:walletId", (req: Request, res: Response) => {
-    const policy = policyEngine.getPolicy(req.params.walletId as string);
+    const walletId = req.params.walletId as string;
+    requireWalletAuthorization(walletId, req);
+    const policy = policyEngine.getPolicy(walletId);
     if (!policy) {
       throw new PolicyError("No policy found", 404);
     }
@@ -1221,6 +1269,7 @@ return 1
     rbac.requirePermission("policy:read"),
     wrapHandler(async (req: Request, res: Response) => {
       const walletId = req.params.walletId as string;
+      requireWalletAuthorization(walletId, req);
       const policy = policyEngine.getPolicy(walletId);
       if (!policy) {
         throw new PolicyError("No policy found", 404);
@@ -1333,6 +1382,7 @@ return 1
     rbac.requirePermission("policy:read"),
     wrapHandler(async (req: Request, res: Response) => {
       const walletId = req.params.walletId as string;
+      requireWalletAuthorization(walletId, req);
       const policy = policyEngine.getPolicy(walletId);
       if (!policy) {
         throw new PolicyError("No policy found", 404);
@@ -1392,6 +1442,7 @@ return 1
       }
 
       const walletId = req.params.walletId as string;
+      requireWalletAuthorization(walletId, req);
       if (parsed.data.walletId !== walletId) {
         throw new ValidationError("walletId in the request body must match the URL");
       }
@@ -1434,6 +1485,7 @@ return 1
 
   app.delete("/policy/:walletId", rbac.requirePermission("policy:write"), (req: Request, res: Response) => {
     const walletId = req.params.walletId as string;
+    requireWalletAuthorization(walletId, req);
     if (!policyEngine.getPolicy(walletId)) {
       throw new PolicyError("No policy found", 404);
     }
@@ -1573,6 +1625,7 @@ return 1
       if (!StrKey.isValidEd25519PublicKey(address)) {
         throw new ValidationError("address must be a valid Stellar public key");
       }
+      requireWalletAuthorization(address, req);
 
       const parsed = WalletPatchSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -1607,6 +1660,7 @@ return 1
       if (!StrKey.isValidEd25519PublicKey(address)) {
         throw new ValidationError("address must be a valid Stellar public key");
       }
+      requireWalletAuthorization(address, req);
 
       const parsed = WalletCloseSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -1765,6 +1819,7 @@ return 1
       if (!StrKey.isValidEd25519PublicKey(address)) {
         throw new ValidationError("address must be a valid Stellar public key");
       }
+      requireWalletAuthorization(address, req);
 
       const limitParam = req.query.limit;
       const limit = limitParam === undefined ? 20 : Number(limitParam);
@@ -1808,6 +1863,7 @@ return 1
       if (!StrKey.isValidEd25519PublicKey(address)) {
         throw new ValidationError("address must be a valid Stellar public key");
       }
+      requireWalletAuthorization(address, req);
 
       const { client: requestClient } = resolveNetworkForRequest(req);
       const account = await requestClient.horizon.loadAccount(address);

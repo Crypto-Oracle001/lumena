@@ -6,5 +6,13 @@
  * itself lives at `src/logger.ts`. This module keeps both import paths
  * pointing at the same singleton so log configuration is applied once.
  */
-export { logger, httpLogger, auditLog, sanitizeError, sanitizeErrorMessage } from "../logger.js";
+export {
+  logger,
+  httpLogger,
+  auditLog,
+  sanitizeError,
+  sanitizeErrorMessage,
+  redactSensitiveData,
+  REDACTED,
+} from "../logger.js";
 export type { AuditLogEntry } from "../logger.js";

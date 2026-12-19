@@ -631,3 +631,142 @@ export interface SponsorWithdrawalResult {
    */
   error?: string;
 }
+
+/**
+ * Configuration enforcing a maximum number of operations on submitted
+ * transactions.
+ *
+ * @remarks
+ * Stellar limits a single transaction to 100 operations at the protocol
+ * level. This configuration allows callers to enforce a stricter, policy-level
+ * cap before a transaction is signed or submitted.
+ *
+ * When `maxOperations` is omitted, the protocol limit (`100`) is used as a
+ * backwards-compatible default. A value of `0` is invalid and rejected.
+ *
+ * @example
+ * ```ts
+ * const config: MaxOperationsConfig = { maxOperations: 50 };
+ * ```
+ */
+export interface MaxOperationsConfig {
+  /**
+   * Maximum number of operations permitted in a single transaction. Must be a
+   * positive integer no greater than the Stellar protocol limit of `100`.
+   * Defaults to `100` when omitted.
+   */
+  maxOperations?: number;
+}
+
+/**
+ * Machine-readable codes describing why a fee-bump transaction failed
+ * invariant validation.
+ *
+ * @remarks
+ * - `"missing-inner-transaction"` — the fee-bump envelope has no inner
+ *   transaction.
+ * - `"missing-fee-source"` — the outer fee-bump transaction has no fee source
+ *   account.
+ * - `"missing-fee-bump-signature"` — the outer fee-bump transaction is not
+ *   signed by the fee source account.
+ * - `"inner-signature-missing"` — the inner transaction is not signed by its
+ *   source account.
+ * - `"fee-too-low"` — the outer max fee is lower than the inner transaction
+ *   fee.
+ * - `"inner-sequence-invalid"` — the inner transaction sequence number is not
+ *   a valid positive integer.
+ * - `"network-mismatch"` — the transaction was built for a different network
+ *   passphrase than the one being validated against.
+ * - `"invalid-envelope"` — the envelope could not be parsed or is malformed.
+ */
+export type FeeBumpInvariantCode =
+  | "missing-inner-transaction"
+  | "missing-fee-source"
+  | "missing-fee-bump-signature"
+  | "inner-signature-missing"
+  | "fee-too-low"
+  | "inner-sequence-invalid"
+  | "network-mismatch"
+  | "invalid-envelope";
+
+/**
+ * A single fee-bump invariant violation.
+ *
+ * @example
+ * ```ts
+ * const violation: FeeBumpInvariantViolation = {
+ *   code: "fee-too-low",
+ *   message: "Outer max fee (100) is lower than inner fee (200).",
+ * };
+ * ```
+ */
+export interface FeeBumpInvariantViolation {
+  /**
+   * The machine-readable violation code.
+   */
+  code: FeeBumpInvariantCode;
+
+  /**
+   * A human-readable description of the violation.
+   */
+  message: string;
+}
+
+/**
+ * The result of validating fee-bump inner and outer transaction invariants.
+ *
+ * @example
+ * ```ts
+ * const result: FeeBumpValidationResult = {
+ *   valid: false,
+ *   violations: [{ code: "fee-too-low", message: "..." }],
+ * };
+ * ```
+ */
+export interface FeeBumpValidationResult {
+  /**
+   * Whether the fee-bump transaction satisfied every invariant.
+   */
+  valid: boolean;
+
+  /**
+   * The invariant violations found. Empty when {@link FeeBumpValidationResult.valid}
+   * is `true`.
+   */
+  violations: FeeBumpInvariantViolation[];
+}
+
+/**
+ * A cosign approval cryptographically bound to a specific transaction hash and
+ * network passphrase.
+ *
+ * @remarks
+ * Binding approvals to both the transaction hash and the network passphrase
+ * prevents an approval collected for one transaction (or one network) from
+ * being replayed against a different transaction or network.
+ *
+ * @example
+ * ```ts
+ * const approval: CosignApprovalBinding = {
+ *   transactionHash: "abc123...",
+ *   networkPassphrase: "Test SDF Network ; September 2015",
+ *   approver: "GAPPROVER...1",
+ * };
+ * ```
+ */
+export interface CosignApprovalBinding {
+  /**
+   * The hex-encoded transaction hash the approval is bound to.
+   */
+  transactionHash: string;
+
+  /**
+   * The network passphrase the approval is bound to.
+   */
+  networkPassphrase: string;
+
+  /**
+   * The Stellar public key of the approver, when available.
+   */
+  approver?: string;
+}
