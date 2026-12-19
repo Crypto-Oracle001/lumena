@@ -1,6 +1,19 @@
-import { Account, Asset, Keypair, Networks, Operation } from "@stellar/stellar-sdk";
+import {
+  Account,
+  Asset,
+  FeeBumpTransaction,
+  Keypair,
+  Networks,
+  Operation,
+  TransactionBuilder,
+} from "@stellar/stellar-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildTransaction } from "../stellar/transaction.js";
+import {
+  buildTransaction,
+  DEFAULT_MAX_OPERATIONS,
+  validateFeeBumpTransaction,
+  validateMaxOperations,
+} from "../stellar/transaction.js";
 import {
   decodeUrFrames,
   encodeUrFrames,
@@ -30,6 +43,174 @@ describe("buildTransaction", () => {
     expect(transaction.source).toBe(sourceAccount.accountId());
     expect(transaction.operations).toHaveLength(1);
     expect(sourceAccount.sequenceNumber()).toBe("8");
+  });
+});
+
+describe("validateMaxOperations", () => {
+  const buildWithOperations = (count: number) => {
+    const sourceAccount = new Account(Keypair.random().publicKey(), "7");
+    const operations = Array.from({ length: count }, () =>
+      Operation.payment({
+        destination: Keypair.random().publicKey(),
+        asset: Asset.native(),
+        amount: "1",
+      }),
+    );
+    return buildTransaction({
+      sourceAccount,
+      operations,
+      networkPassphrase: Networks.TESTNET,
+    });
+  };
+
+  it("exposes a backwards-compatible default limit", () => {
+    expect(DEFAULT_MAX_OPERATIONS).toBe(100);
+  });
+
+  it("accepts a transaction with zero operations", () => {
+    const transaction = buildWithOperations(0);
+    expect(() => validateMaxOperations(transaction)).not.toThrow();
+  });
+
+  it("accepts a transaction with one operation", () => {
+    const transaction = buildWithOperations(1);
+    expect(() => validateMaxOperations(transaction)).not.toThrow();
+  });
+
+  it("accepts a transaction at the limit boundary", () => {
+    const transaction = buildWithOperations(5);
+    expect(() => validateMaxOperations(transaction, { maxOperations: 5 })).not.toThrow();
+  });
+
+  it("rejects a transaction one operation over the limit", () => {
+    const transaction = buildWithOperations(6);
+    expect(() => validateMaxOperations(transaction, { maxOperations: 5 })).toThrow(
+      /operation/i,
+    );
+  });
+
+  it("rejects a transaction exceeding the default limit", () => {
+    const transaction = buildWithOperations(DEFAULT_MAX_OPERATIONS + 1);
+    expect(() => validateMaxOperations(transaction)).toThrow(/operation/i);
+  });
+
+  it("rejects invalid maxOperations configuration", () => {
+    const transaction = buildWithOperations(1);
+    expect(() => validateMaxOperations(transaction, { maxOperations: -1 })).toThrow(
+      /maxOperations/i,
+    );
+    expect(() =>
+      validateMaxOperations(transaction, { maxOperations: 1.5 }),
+    ).toThrow(/maxOperations/i);
+    expect(() =>
+      validateMaxOperations(transaction, { maxOperations: Number.NaN }),
+    ).toThrow(/maxOperations/i);
+  });
+
+  it("rejects invalid transaction input", () => {
+    expect(() =>
+      validateMaxOperations(undefined as unknown as Parameters<typeof validateMaxOperations>[0]),
+    ).toThrow(/transaction/i);
+  });
+});
+
+describe("validateFeeBumpTransaction", () => {
+  const buildInner = (fee = "100") => {
+    const sourceAccount = new Account(Keypair.random().publicKey(), "7");
+    return new TransactionBuilder(sourceAccount, {
+      fee,
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(
+        Operation.payment({
+          destination: Keypair.random().publicKey(),
+          asset: Asset.native(),
+          amount: "1",
+        }),
+      )
+      .setTimeout(30)
+      .build();
+  };
+
+  const buildFeeBump = (
+    inner: ReturnType<typeof buildInner>,
+    fee = "200",
+    feeSource = Keypair.random().publicKey(),
+  ) =>
+    TransactionBuilder.buildFeeBumpTransaction(
+      feeSource,
+      fee,
+      inner,
+      Networks.TESTNET,
+    );
+
+  it("accepts a valid fee-bump transaction", () => {
+    const inner = buildInner();
+    const feeBump = buildFeeBump(inner);
+    expect(() => validateFeeBumpTransaction(feeBump)).not.toThrow();
+  });
+
+  it("rejects a non fee-bump transaction", () => {
+    const inner = buildInner();
+    expect(() =>
+      validateFeeBumpTransaction(
+        inner as unknown as Parameters<typeof validateFeeBumpTransaction>[0],
+      ),
+    ).toThrow(/fee.?bump/i);
+  });
+
+  it("rejects a fee-bump whose outer fee is lower than the inner fee", () => {
+    const inner = buildInner("1000");
+    const feeBump = buildFeeBump(inner, "100");
+    expect(() => validateFeeBumpTransaction(feeBump)).toThrow(/fee/i);
+  });
+
+  it("rejects a fee-bump whose fee source equals the inner source", () => {
+    const inner = buildInner();
+    const feeBump = buildFeeBump(inner, "200", inner.source);
+    expect(() => validateFeeBumpTransaction(feeBump)).toThrow(/fee source/i);
+  });
+
+  it("rejects a fee-bump whose inner transaction has no operations", () => {
+    const sourceAccount = new Account(Keypair.random().publicKey(), "7");
+    const emptyInner = new TransactionBuilder(sourceAccount, {
+      fee: "100",
+      networkPassphrase: Networks.TESTNET,
+    })
+      .setTimeout(30)
+      .build();
+    const feeBump = buildFeeBump(emptyInner);
+    expect(() => validateFeeBumpTransaction(feeBump)).toThrow(/operation/i);
+  });
+
+  it("rejects a fee-bump whose inner transaction exceeds the operation limit", () => {
+    const sourceAccount = new Account(Keypair.random().publicKey(), "7");
+    const builder = new TransactionBuilder(sourceAccount, {
+      fee: "100",
+      networkPassphrase: Networks.TESTNET,
+    });
+    for (let i = 0; i < 6; i += 1) {
+      builder.addOperation(
+        Operation.payment({
+          destination: Keypair.random().publicKey(),
+          asset: Asset.native(),
+          amount: "1",
+        }),
+      );
+    }
+    const inner = builder.setTimeout(30).build();
+    const feeBump = buildFeeBump(inner);
+    expect(() =>
+      validateFeeBumpTransaction(feeBump, { maxOperations: 5 }),
+    ).toThrow(/operation/i);
+  });
+
+  it("rejects invalid fee-bump input", () => {
+    expect(() =>
+      validateFeeBumpTransaction(
+        undefined as unknown as FeeBumpTransaction,
+      ),
+    ).toThrow(/fee.?bump/i);
   });
 });
 

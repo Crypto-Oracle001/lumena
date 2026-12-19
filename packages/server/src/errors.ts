@@ -57,6 +57,60 @@ export class ClockSkewError extends Error {
   }
 }
 
+export type MaxOperationsMetadata = {
+  limit: number;
+  actual: number;
+};
+
+export class MaxOperationsExceededError extends ValidationError {
+  limit: number;
+  actual: number;
+
+  constructor(limit: number, actual: number, message?: string) {
+    super(
+      message ?? `Transaction exceeds maximum operation count (limit ${limit}, got ${actual})`,
+      { limit, actual },
+      400
+    );
+    this.name = "MaxOperationsExceededError";
+    this.limit = limit;
+    this.actual = actual;
+  }
+}
+
+export type FeeBumpInvariantCode =
+  | "INNER_NOT_FEE_BUMP"
+  | "OUTER_NOT_FEE_BUMP"
+  | "INNER_ALREADY_FEE_BUMP"
+  | "MISSING_INNER_TRANSACTION"
+  | "MISSING_FEE_SOURCE"
+  | "FEE_TOO_LOW"
+  | "INVALID_SEQUENCE"
+  | "INVALID_SIGNATURE"
+  | "INNER_OUTER_MISMATCH";
+
+export class FeeBumpInvariantError extends ValidationError {
+  invariant: FeeBumpInvariantCode;
+
+  constructor(invariant: FeeBumpInvariantCode, message?: string) {
+    super(message ?? `Fee-bump transaction invariant violated: ${invariant}`, { invariant }, 400);
+    this.name = "FeeBumpInvariantError";
+    this.invariant = invariant;
+  }
+}
+
+export type CosignBindingCode = "HASH_MISMATCH" | "NETWORK_MISMATCH" | "MISSING_BINDING";
+
+export class CosignBindingError extends PolicyError {
+  binding: CosignBindingCode;
+
+  constructor(binding: CosignBindingCode, message?: string) {
+    super(message ?? `Cosign approval binding failed: ${binding}`, 403, `COSIGN_${binding}`);
+    this.name = "CosignBindingError";
+    this.binding = binding;
+  }
+}
+
 export type TenantQuotaMetadata = {
   limit: number;
   remaining: number;
@@ -90,10 +144,34 @@ export const errorHandler = (
 ): Response => {
   logger.error({ err }, "Lumen error");
 
+  if (err instanceof MaxOperationsExceededError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: "MAX_OPERATIONS_EXCEEDED",
+      details: { limit: err.limit, actual: err.actual },
+    });
+  }
+
+  if (err instanceof FeeBumpInvariantError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: "FEE_BUMP_INVARIANT_VIOLATED",
+      details: { invariant: err.invariant },
+    });
+  }
+
   if (err instanceof ValidationError) {
     return res.status(err.statusCode).json({
       error: err.message,
       details: err.details,
+    });
+  }
+
+  if (err instanceof CosignBindingError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code ?? `COSIGN_${err.binding}`,
+      details: { binding: err.binding },
     });
   }
 

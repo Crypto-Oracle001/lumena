@@ -102,13 +102,62 @@ export interface CosignAuthEntryRequest {
   walletAddress: string;
   /** Ledger sequence after which the auth entry signature expires. */
   validUntilLedgerSeq: number;
+  /**
+   * Hex-encoded transaction hash the approval is bound to. When provided, the
+   * approval record is bound to this hash and consumption must present the
+   * same value.
+   */
+  transactionHash?: string;
+  /**
+   * Stellar network passphrase the approval is bound to. Defaults to the
+   * client's configured network passphrase.
+   */
+  networkPassphrase?: string;
 }
 
 export interface CosignAuthEntryResult {
   signedEntryXdr: string;
   approved: boolean;
   reason?: string;
+  code?: string;
   rulesEvaluated?: string[];
+  /** Hex-encoded transaction hash the approval is bound to. */
+  transactionHash?: string;
+  /** Network passphrase the approval is bound to. */
+  networkPassphrase?: string;
+}
+
+/** Typed error codes for approval binding failures. */
+export type ApprovalBindingErrorCode =
+  | "APPROVAL_BINDING_MISSING"
+  | "APPROVAL_TRANSACTION_MISMATCH"
+  | "APPROVAL_NETWORK_MISMATCH";
+
+/** Error thrown when an approval is missing or does not match its binding. */
+export class ApprovalBindingError extends Error {
+  readonly code: ApprovalBindingErrorCode;
+
+  constructor(code: ApprovalBindingErrorCode, message: string) {
+    super(message);
+    this.name = "ApprovalBindingError";
+    this.code = code;
+  }
+}
+
+/** Stored approval record bound to a transaction hash and network. */
+export interface ApprovalRecord {
+  transactionHash: string;
+  networkPassphrase: string;
+  walletAddress: string;
+  validUntilLedgerSeq: number;
+  createdAt: number;
+}
+
+/** Request to consume a previously created approval record. */
+export interface ConsumeApprovalRequest {
+  transactionHash: string;
+  networkPassphrase: string;
+  walletAddress?: string;
 }
 
 export interface BatchCosignItemResult {
@@ -137,6 +186,7 @@ export class CosignerService {
   private maxSequenceRetries: number;
   private sequenceRetryBaseDelayMs: number;
   private simulationLimits: SimulationLimits;
+  private approvalRecords = new Map<string, ApprovalRecord>();
 
   constructor(opts: CosignerOpts) {
     this.client = opts.client;
@@ -521,6 +571,29 @@ export class CosignerService {
       };
     }
 
+    const networkPassphrase =
+      request.networkPassphrase ?? this.client.networkPassphrase;
+    if (networkPassphrase !== this.client.networkPassphrase) {
+      return {
+        signedEntryXdr: "",
+        approved: false,
+        reason: "Network passphrase does not match the configured network",
+        code: "APPROVAL_NETWORK_MISMATCH",
+        rulesEvaluated: policyResult.rulesEvaluated,
+      };
+    }
+
+    const transactionHash = request.transactionHash;
+    if (transactionHash !== undefined && !/^[0-9a-fA-F]{64}$/.test(transactionHash)) {
+      return {
+        signedEntryXdr: "",
+        approved: false,
+        reason: "Invalid transaction hash binding",
+        code: "APPROVAL_BINDING_MISSING",
+        rulesEvaluated: policyResult.rulesEvaluated,
+      };
+    }
+
     const signerPublicKey = this.signer.publicKey();
     const signed = await authorizeEntry(
       entry,
@@ -529,14 +602,90 @@ export class CosignerService {
         publicKey: signerPublicKey,
       }),
       request.validUntilLedgerSeq,
-      this.client.networkPassphrase
+      networkPassphrase
     );
+
+    if (transactionHash !== undefined) {
+      this.approvalRecords.set(this.approvalKey(transactionHash, networkPassphrase), {
+        transactionHash: transactionHash.toLowerCase(),
+        networkPassphrase,
+        walletAddress: request.walletAddress,
+        validUntilLedgerSeq: request.validUntilLedgerSeq,
+        createdAt: Date.now(),
+      });
+    }
 
     return {
       signedEntryXdr: signed.toXDR("base64"),
       approved: true,
       rulesEvaluated: policyResult.rulesEvaluated,
+      transactionHash: transactionHash?.toLowerCase(),
+      networkPassphrase,
     };
+  }
+
+  private approvalKey(transactionHash: string, networkPassphrase: string): string {
+    return `${networkPassphrase}:${transactionHash.toLowerCase()}`;
+  }
+
+  /**
+   * Consumes a stored approval record, verifying that the transaction hash and
+   * network passphrase match the values the approval was bound to. Throws an
+   * {@link ApprovalBindingError} when the record is missing or mismatched.
+   */
+  consumeApproval(request: ConsumeApprovalRequest): ApprovalRecord {
+    if (!request.transactionHash || !request.networkPassphrase) {
+      throw new ApprovalBindingError(
+        "APPROVAL_BINDING_MISSING",
+        "Approval consumption requires both transactionHash and networkPassphrase"
+      );
+    }
+
+    if (request.networkPassphrase !== this.client.networkPassphrase) {
+      throw new ApprovalBindingError(
+        "APPROVAL_NETWORK_MISMATCH",
+        "Approval network passphrase does not match the configured network"
+      );
+    }
+
+    const record = this.approvalRecords.get(
+      this.approvalKey(request.transactionHash, request.networkPassphrase)
+    );
+    if (!record) {
+      throw new ApprovalBindingError(
+        "APPROVAL_TRANSACTION_MISMATCH",
+        "No approval record found for the given transaction hash and network"
+      );
+    }
+
+    if (record.transactionHash !== request.transactionHash.toLowerCase()) {
+      throw new ApprovalBindingError(
+        "APPROVAL_TRANSACTION_MISMATCH",
+        "Approval transaction hash does not match"
+      );
+    }
+
+    if (record.networkPassphrase !== request.networkPassphrase) {
+      throw new ApprovalBindingError(
+        "APPROVAL_NETWORK_MISMATCH",
+        "Approval network passphrase does not match"
+      );
+    }
+
+    if (
+      request.walletAddress !== undefined &&
+      record.walletAddress !== request.walletAddress
+    ) {
+      throw new ApprovalBindingError(
+        "APPROVAL_TRANSACTION_MISMATCH",
+        "Approval wallet address does not match"
+      );
+    }
+
+    this.approvalRecords.delete(
+      this.approvalKey(request.transactionHash, request.networkPassphrase)
+    );
+    return record;
   }
 
   /**
