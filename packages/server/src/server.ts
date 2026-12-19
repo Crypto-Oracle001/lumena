@@ -49,6 +49,16 @@ import {
   type TenantStore,
 } from "./middleware/auth.js";
 import { createSep10Router, type Sep10Config } from "./auth/sep10.js";
+import {
+  createJwtKeySet,
+  verifyJwtWithKeySet,
+  type JwtKeySet,
+  type JwtKeySetOptions,
+} from "./auth/jwt-keys.js";
+import {
+  createCsrfMiddleware,
+  type CsrfOriginOptions,
+} from "./middleware/csrf.js";
 import type { SequenceAllocator } from "./fee-sponsor/sequence-allocator.js";
 import {
   CosignRequestSchema,
@@ -803,7 +813,37 @@ return 1
     resolveNetworkPassphrase: (req: Request) =>
       resolveNetworkForRequest(req).config.networkPassphrase,
   });
-  const rbac = createRbacMiddleware(opts.rbac);
+  const rbac = createRbacMiddleware({
+    ...opts.rbac,
+    jwtKeySet: jwtKeySetInstance,
+    maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+    clockSkewSeconds: opts.jwtClockSkewSeconds,
+  });
+
+  // #634/#635 — JWT key set with `kid` rotation plus lifetime/skew bounds.
+  // Shared by the RBAC middleware and the audit WebSocket upgrade path so both
+  // enforce the same key and claim constraints.
+  const jwtKeySet: JwtKeySet = createJwtKeySet({
+    ...(opts.jwtKeySet instanceof Object && "verify" in opts.jwtKeySet
+      ? {}
+      : (opts.jwtKeySet as JwtKeySetOptions | undefined)),
+    secret: process.env.JWT_SECRET,
+    maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+    clockSkewSeconds: opts.jwtClockSkewSeconds,
+  });
+  const jwtKeySetInstance =
+    opts.jwtKeySet instanceof Object && "verify" in opts.jwtKeySet
+      ? (opts.jwtKeySet as JwtKeySet)
+      : jwtKeySet;
+
+  // #636 — CSRF + Origin checks for cookie-authenticated sessions. Only
+  // requests that actually carry the session cookie are subject to the check,
+  // so API-key and bearer-token clients are unaffected.
+  const csrfMiddleware = createCsrfMiddleware({
+    ...opts.csrf,
+    allowedOrigins: opts.csrf?.allowedOrigins ?? currentCorsOrigins,
+  });
+  app.use(csrfMiddleware);
 
   // #632 — per-wallet authorization. Verifies the authenticated principal is
   // allowed to act on the target wallet address. Returns 403 on failure.
@@ -2145,12 +2185,17 @@ return 1
         }
       }
 
-      // 2. Check RBAC / JWT claims if configured
-      if (!authenticated && (opts.rbac || jwtSecret)) {
+      // 2. Check RBAC / JWT claims if configured. #634/#635 — verification uses
+      // the shared key set so rotated `kid`s and lifetime/skew bounds apply.
+      if (!authenticated && (opts.rbac || jwtSecret || opts.jwtKeySet)) {
         if (!req.headers.authorization && providedKey) {
           req.headers.authorization = `Bearer ${providedKey}`;
         }
-        const claims = parseClaims(req as Request);
+        const claims = parseClaims(req as Request, {
+          keySet: jwtKeySetInstance,
+          maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+          clockSkewSeconds: opts.jwtClockSkewSeconds,
+        });
         if (claims) {
           const permissions = ROLE_PERMISSIONS[claims.role] ?? [];
           if (permissions.includes("audit:read")) {
@@ -2204,7 +2249,7 @@ return 1
       }
 
       // 4. If no authentication is configured at all, pass through
-      if (!expectedApiKey && !opts.rbac && !jwtSecret && !tenantStore) {
+      if (!expectedApiKey && !opts.rbac && !jwtSecret && !opts.jwtKeySet && !tenantStore) {
         authenticated = true;
       }
 

@@ -149,9 +149,87 @@ declare global {
   }
 }
 
+/**
+ * A single HS256 signing key used to verify JWTs. Keys are identified by a
+ * `kid` header so that rotation can be performed without invalidating tokens
+ * signed with a previous key.
+ */
+export interface JwtSigningKey {
+  /** Key id advertised in the JWT `kid` header. */
+  kid: string;
+  /** Shared secret used for HS256 signing/verification. */
+  secret: string;
+  /**
+   * Optional ISO timestamp after which the key must no longer be accepted for
+   * verification. Useful for retiring a rotated key.
+   */
+  retiredAt?: string;
+}
+
+/**
+ * Ordered set of JWT signing keys supporting rotation. Verification tries the
+ * key matching the token's `kid` header first, then falls back to all active
+ * keys for backwards compatibility with tokens that omit `kid`.
+ */
+export interface JwtKeySet {
+  /** Active keys, newest first. */
+  keys: JwtSigningKey[];
+  /**
+   * Maximum accepted token lifetime in seconds (measured from `iat` to `exp`).
+   * Tokens exceeding this bound are rejected. Defaults to 3600.
+   */
+  maxLifetimeSeconds?: number;
+  /**
+   * Maximum tolerated clock skew in seconds applied to `exp`/`nbf` checks.
+   * Bounded to a sane maximum (see {@link MAX_CLOCK_SKEW_SECONDS}). Defaults to 30.
+   */
+  clockSkewSeconds?: number;
+}
+
+/** Hard upper bound on configurable clock skew to prevent replay windows. */
+export const MAX_CLOCK_SKEW_SECONDS = 300;
+
+/** Default maximum accepted JWT lifetime (1 hour). */
+export const DEFAULT_MAX_JWT_LIFETIME_SECONDS = 3600;
+
+/** Default tolerated clock skew (30 seconds). */
+export const DEFAULT_CLOCK_SKEW_SECONDS = 30;
+
+/**
+ * CSRF / Origin configuration for cookie-authenticated sessions.
+ */
+export interface CsrfConfig {
+  /**
+   * Cookie name carrying the double-submit CSRF token. Defaults to
+   * `lumen_csrf`.
+   */
+  cookieName?: string;
+  /**
+   * Header name carrying the CSRF token for state-changing requests. Defaults
+   * to `x-csrf-token`.
+   */
+  headerName?: string;
+  /**
+   * Allowlist of trusted origins (e.g. `https://app.example.com`). When empty,
+   * Origin/Referer checks are skipped and only the CSRF token is enforced.
+   */
+  trustedOrigins?: string[];
+  /**
+   * When true (default), state-changing cookie-authenticated requests must
+   * carry a valid CSRF token and a trusted Origin/Referer.
+   */
+  enabled?: boolean;
+}
+
 export interface AuthMiddlewareOpts {
   apiKey?: string;
+  /**
+   * Legacy single HS256 secret. Retained for backwards compatibility; when
+   * `jwtKeySet` is provided it takes precedence.
+   */
   jwtSecret?: string;
+  /** Rotation-aware JWT key set (kid support, lifetime and skew bounds). */
+  jwtKeySet?: JwtKeySet;
   tenantStore?: TenantStore;
   /** Tenant-scoped network registry; falls back to legacy env config. */
   networkRegistry?: NetworkRegistry;
@@ -294,6 +372,12 @@ interface JwtPayload {
   [key: string]: unknown;
 }
 
+interface JwtHeader {
+  alg?: string;
+  typ?: string;
+  kid?: string;
+}
+
 const VALID_ROLES: ReadonlySet<Role> = new Set<Role>(["admin", "operator", "auditor"]);
 
 function base64UrlDecode(input: string): Buffer {
@@ -319,6 +403,26 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+interface VerifyJwtOpts {
+  maxLifetimeSeconds?: number;
+  clockSkewSeconds?: number;
+  now?: number;
+}
+
+function clampClockSkew(skew: number | undefined): number {
+  if (typeof skew !== "number" || !Number.isFinite(skew) || skew < 0) {
+    return DEFAULT_CLOCK_SKEW_SECONDS;
+  }
+  return Math.min(Math.floor(skew), MAX_CLOCK_SKEW_SECONDS);
+}
+
+function resolveMaxLifetime(max: number | undefined): number {
+  if (typeof max !== "number" || !Number.isFinite(max) || max <= 0) {
+    return DEFAULT_MAX_JWT_LIFETIME_SECONDS;
+  }
+  return Math.floor(max);
+}
+
 /**
  * Verify a JWT and return its decoded payload, or null if invalid.
  *
@@ -337,7 +441,7 @@ function verifyJwt(
   }
   const [headerB64, payloadB64, signatureB64] = parts;
 
-  let header: { alg?: string; typ?: string };
+  let header: JwtHeader;
   try {
     header = JSON.parse(base64UrlDecode(headerB64).toString("utf8"));
   } catch {
@@ -363,15 +467,87 @@ function verifyJwt(
     return null;
   }
 
-  const now = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === "number" && now >= payload.exp) {
-    return null;
+  const now = opts.now ?? Math.floor(Date.now() / 1000);
+  const skew = clampClockSkew(opts.clockSkewSeconds);
+  const maxLifetime = resolveMaxLifetime(opts.maxLifetimeSeconds);
+
+  if (typeof payload.exp === "number") {
+    // Allow bounded skew past expiry.
+    if (now >= payload.exp + skew) {
+      return null;
+    }
   }
-  if (typeof payload.nbf === "number" && now < payload.nbf) {
+  if (typeof payload.nbf === "number") {
+    // Allow bounded skew before not-before.
+    if (now + skew < payload.nbf) {
+      return null;
+    }
+  }
+  if (typeof payload.iat === "number") {
+    // Reject tokens issued in the future beyond the allowed skew.
+    if (payload.iat > now + skew) {
+      return null;
+    }
+    if (typeof payload.exp === "number" && payload.exp - payload.iat > maxLifetime) {
+      return null;
+    }
+  } else if (typeof payload.exp === "number" && payload.exp - now > maxLifetime + skew) {
+    // Without `iat`, bound the remaining lifetime to prevent unbounded tokens.
     return null;
   }
 
   return payload;
+}
+
+/**
+ * Verify an HS256 JWT against a key set, selecting the key by `kid` when
+ * present and falling back to all active keys otherwise.
+ */
+function verifyJwtWithKeySet(token: string, keySet: JwtKeySet): JwtPayload | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    return null;
+  }
+  const [headerB64] = parts;
+
+  let header: JwtHeader;
+  try {
+    header = JSON.parse(base64UrlDecode(headerB64).toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!header || header.alg !== "HS256") {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const activeKeys = keySet.keys.filter(
+    (k) => !k.retiredAt || new Date(k.retiredAt).toISOString() > nowIso,
+  );
+
+  const candidates = header.kid
+    ? activeKeys.filter((k) => k.kid === header.kid)
+    : activeKeys;
+
+  const verifyOpts: VerifyJwtOpts = {
+    maxLifetimeSeconds: keySet.maxLifetimeSeconds,
+    clockSkewSeconds: keySet.clockSkewSeconds,
+  };
+
+  for (const key of candidates) {
+    const payload = verifyJwtWithSecret(token, key.secret, verifyOpts);
+    if (payload) {
+      return payload;
+    }
+  }
+  return null;
+}
+
+/**
+ * Verify an HS256 JWT and return its decoded payload, or null if invalid.
+ */
+function verifyJwt(token: string, secret: string): JwtPayload | null {
+  return verifyJwtWithSecret(token, secret);
 }
 
 function extractUser(payload: JwtPayload): AuthUser | null {
@@ -389,10 +565,119 @@ function looksLikeJwt(token: string): boolean {
   return token.split(".").length === 3;
 }
 
+const SAFE_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) {
+    return out;
+  }
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) {
+      continue;
+    }
+    const name = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (name) {
+      try {
+        out[name] = decodeURIComponent(value);
+      } catch {
+        out[name] = value;
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeOrigin(origin: string): string | undefined {
+  try {
+    const url = new URL(origin);
+    return url.origin.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function isTrustedOrigin(
+  req: Request,
+  trustedOrigins: string[],
+): boolean {
+  if (trustedOrigins.length === 0) {
+    return true;
+  }
+  const allowed = trustedOrigins
+    .map((o) => normalizeOrigin(o))
+    .filter((o): o is string => Boolean(o));
+
+  const originHeader = req.headers.origin as string | undefined;
+  if (originHeader) {
+    const normalized = normalizeOrigin(originHeader);
+    return Boolean(normalized && allowed.includes(normalized));
+  }
+
+  const referer = req.headers.referer as string | undefined;
+  if (referer) {
+    const normalized = normalizeOrigin(referer);
+    return Boolean(normalized && allowed.includes(normalized));
+  }
+
+  return false;
+}
+
+/**
+ * Enforce CSRF and Origin/Referer checks for cookie-authenticated sessions.
+ * Safe methods (GET/HEAD/OPTIONS) bypass the check. State-changing requests
+ * must present a CSRF token (double-submit cookie or header) matching the
+ * configured cookie, and an Origin/Referer within the trusted allowlist.
+ */
+function enforceCsrf(
+  req: Request,
+  config: CsrfConfig,
+): ValidationError | null {
+  if (config.enabled === false) {
+    return null;
+  }
+  const method = (req.method || "GET").toUpperCase();
+  if (SAFE_METHODS.has(method)) {
+    return null;
+  }
+
+  const cookieName = config.cookieName || "lumen_csrf";
+  const headerName = (config.headerName || "x-csrf-token").toLowerCase();
+  const cookies = parseCookies(req.headers.cookie as string | undefined);
+  const cookieToken = cookies[cookieName];
+
+  const headerTokenRaw = req.headers[headerName];
+  const headerToken = Array.isArray(headerTokenRaw)
+    ? headerTokenRaw[0]
+    : headerTokenRaw;
+
+  if (!cookieToken || !headerToken || !safeEqual(cookieToken, headerToken)) {
+    return new ValidationError(
+      "Forbidden: Invalid or missing CSRF token",
+      undefined,
+      403,
+    );
+  }
+
+  const trustedOrigins = config.trustedOrigins || [];
+  if (!isTrustedOrigin(req, trustedOrigins)) {
+    return new ValidationError(
+      "Forbidden: Origin not allowed",
+      undefined,
+      403,
+    );
+  }
+
+  return null;
+}
+
 export function apiKeyAuth(opts: AuthMiddlewareOpts = {}) {
   return (req: Request, _res: Response, next: NextFunction) => {
     const expectedKey = opts.apiKey || process.env.LUMEN_API_KEY;
     const jwtSecret = opts.jwtSecret || process.env.LUMEN_JWT_SECRET;
+    const jwtKeySet = opts.jwtKeySet;
     const tenantStore = opts.tenantStore;
 
     const headerKey = req.headers["x-api-key"] as string | undefined;
@@ -413,6 +698,20 @@ export function apiKeyAuth(opts: AuthMiddlewareOpts = {}) {
         }
       }
       // Invalid JWT: fall through to API-key checks (if any) or reject below.
+    }
+
+    // Cookie-authenticated sessions must pass CSRF and Origin/Referer checks
+    // for state-changing requests.
+    const hasSessionCookie = Boolean(req.headers.cookie);
+    if (hasSessionCookie) {
+      const csrfConfig: CsrfConfig = {
+        ...(opts.csrf || {}),
+        trustedOrigins: opts.csrf?.trustedOrigins || opts.trustedOrigins || [],
+      };
+      const csrfError = enforceCsrf(req, csrfConfig);
+      if (csrfError) {
+        return next(csrfError);
+      }
     }
 
     const providedKey = headerKey || bearerKey;

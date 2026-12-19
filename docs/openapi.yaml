@@ -1,8 +1,22 @@
 openapi: 3.0.3
 info:
   title: Lumen Server API
-  description: API specification and documentation portal for @lumen/server co-signing, fee sponsorship, and policy engine services.
+  description: >
+    API specification and documentation portal for @lumen/server co-signing,
+    fee sponsorship, and policy engine services.
+
+    Cookie-authenticated sessions are protected against cross-site request
+    forgery. State-changing requests (POST, PUT, PATCH, DELETE) that
+    authenticate via a session cookie must present a valid CSRF token in the
+    `X-CSRF-Token` header and must originate from an allowed origin. The token
+    is issued by the server (for example via `GET /auth/csrf-token`) and is
+    bound to the caller's session. Requests are rejected with `403` when the
+    token is missing, malformed, or does not match the session, or when the
+    `Origin` (or, if absent, `Referer`) header is not in the configured
+    allowlist. Requests authenticated with an API key or bearer token are not
+    subject to these checks.
   version: 0.1.0
+=======
 servers:
   - url: http://localhost:3000
     description: Local development server
@@ -89,6 +103,7 @@ paths:
         passphrase the approval is bound to; approvals are only valid for that
         exact transaction hash on that exact network.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -169,7 +184,9 @@ paths:
                   - error
                   - reason
         '403':
-          description: Transaction denied by policy rules
+          description: >
+            Transaction denied by policy rules, or the request failed CSRF /
+            Origin validation for a cookie-authenticated session.
           content:
             application/json:
               schema:
@@ -177,6 +194,10 @@ paths:
                 properties:
                   error:
                     type: string
+                    description: >
+                      `policy_denied` when denied by policy rules;
+                      `csrf_token_invalid` or `origin_not_allowed` when CSRF or
+                      Origin validation fails.
                     example: policy_denied
                   reasonCode:
                     $ref: '#/components/schemas/PolicyReasonCode'
@@ -186,8 +207,8 @@ paths:
                     example: Spend limit exceeded
                 required:
                   - error
-                  - reasonCode
                   - reason
+=======
         '422':
           description: >
             Soroban simulation failed or exceeded the configured resource policy.
@@ -222,6 +243,7 @@ paths:
         count, and the outer fee-bump fee must be at least the inner transaction
         fee. Violations are rejected with 400 and `invalid_fee_bump`.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -296,6 +318,7 @@ paths:
         and maximum operation count enforcement as `/fee-bump` apply; violations
         are rejected with 400 before submission.
       requestBody:
+=======
         required: true
         content:
           application/json:
@@ -352,6 +375,7 @@ paths:
                   - error
                   - reason
   /wallets:
+=======
     get:
       summary: List Registered Wallets
       description: Returns all wallet addresses registered in the WalletRegistry. Protected by API key authentication. Supports pagination via limit and offset query parameters.
@@ -415,6 +439,7 @@ paths:
       security:
         - bearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: address
           in: path
           required: true
@@ -423,6 +448,8 @@ paths:
           description: Stellar public key address of the wallet.
           example: GAD7654...
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -463,10 +490,17 @@ paths:
         '401':
           description: Missing or invalid API key
         '403':
-          description: Insufficient permissions
+          description: >
+            Insufficient permissions, or CSRF token missing/invalid or
+            Origin/Referer not allowed for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Wallet not found
   /wallet/create:
+=======
     post:
       summary: Create Seedless Wallet
       description: Provisions a new sponsored Stellar account with multi-signature key configuration.
@@ -616,8 +650,16 @@ paths:
           description: Missing or invalid API key
     post:
       summary: Create or Update Wallet Policy
-      description: Configures spend limit, velocity, or allowlist policy rules for a specific wallet.
+      description: >
+        Configures spend limit, velocity, or allowlist policy rules for a
+        specific wallet. When authenticated via a session cookie, the request
+        must include a valid `X-CSRF-Token` header and an allowed
+        `Origin`/`Referer`; otherwise the request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -645,7 +687,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Policy'
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /policy/{walletId}:
+=======
+>>
     get:
       summary: Get Wallet Policy
       description: Retrieves active policy rules for a given wallet address.
@@ -674,6 +726,7 @@ paths:
         This is a dry run: it does not co-sign the transaction and does not
         record velocity or any other state.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: walletId
           in: path
           required: true
@@ -681,6 +734,8 @@ paths:
             type: string
           description: Stellar public key address of the wallet.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -702,9 +757,19 @@ paths:
                 $ref: '#/components/schemas/RuleEvaluationResult'
         '400':
           description: Invalid request or malformed XDR
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: No policy found for wallet
   /policy/{id}/versions:
+=======
+>>
     get:
       summary: List Policy Versions
       description: Returns the immutable version history for a policy, newest first, including author and timestamp for each version.
@@ -744,6 +809,7 @@ paths:
         recorded as a new version (with `author` and `createdAt`) so history is
         never rewritten. Rolling back to the current version is rejected.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -751,6 +817,8 @@ paths:
             type: string
           description: Policy ID.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -775,9 +843,19 @@ paths:
           description: >
             Invalid rollback request (e.g. non-integer version, version equal to
             the current version, or target version was never approved).
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Policy or version not found
   /policy/templates:
+=======
+>>
     get:
       summary: List Policy Templates
       description: Returns the built-in named policy templates (conservative, payroll, dapp-session) validated against the rule schemas.
@@ -813,6 +891,7 @@ paths:
       summary: Apply Policy Template
       description: Applies a named policy template to a wallet, creating a new policy version.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: name
           in: path
           required: true
@@ -821,6 +900,8 @@ paths:
             enum: [conservative, payroll, dapp-session]
           description: Template name.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -842,9 +923,19 @@ paths:
                 $ref: '#/components/schemas/Policy'
         '400':
           description: Invalid template or request
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Template not found
   /policy/{walletId}/export:
+=======
+>>
     get:
       summary: Export Wallet Policy
       description: >
@@ -875,8 +966,15 @@ paths:
         Imports a JSON policy document, validating `schemaVersion` and all rules
         against the rule schemas before storing a new policy version. Unknown
         rule types, missing required fields, and unsupported schema versions are
-        rejected with 400 and a structured list of validation errors.
+        rejected with 400 and a structured list of validation errors. When
+        authenticated via a session cookie, the request must include a valid
+        `X-CSRF-Token` header and an allowed `Origin`/`Referer`; otherwise the
+        request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -895,7 +993,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PolicyValidationError'
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /webhooks:
+=======
+>>
     get:
       summary: List Webhooks
       description: Returns all registered webhook configurations (secrets omitted).
@@ -910,8 +1018,16 @@ paths:
                   $ref: '#/components/schemas/WebhookConfig'
     post:
       summary: Register Webhook
-      description: Registers a new webhook endpoint to receive Lumen event notifications.
+      description: >
+        Registers a new webhook endpoint to receive Lumen event notifications.
+        When authenticated via a session cookie, the request must include a
+        valid `X-CSRF-Token` header and an allowed `Origin`/`Referer`; otherwise
+        the request is rejected with `403`.
+      parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -926,11 +1042,22 @@ paths:
                 $ref: '#/components/schemas/WebhookConfig'
         '400':
           description: Invalid webhook configuration
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
   /webhooks/{id}:
+=======
+>>
     delete:
       summary: Delete Webhook
       description: Unregisters a webhook by its ID.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -940,8 +1067,18 @@ paths:
       responses:
         '204':
           description: Webhook deleted
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
+=======
+>>
     patch:
       summary: Update Webhook
       description: >
@@ -949,6 +1086,7 @@ paths:
         event list. At least one field must be provided. The webhook ID and secret
         cannot be changed.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -956,6 +1094,8 @@ paths:
             type: string
           description: Webhook ID.
       requestBody:
+=======
+>>
         required: true
         content:
           application/json:
@@ -989,9 +1129,19 @@ paths:
                 $ref: '#/components/schemas/WebhookConfig'
         '400':
           description: Invalid patch payload
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
   /webhooks/dlq:
+=======
+>>
     get:
       summary: List Dead-Letter Deliveries
       description: >
@@ -1047,6 +1197,7 @@ paths:
       security:
         - bearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -1054,6 +1205,8 @@ paths:
             type: string
           description: Dead-letter entry ID.
       responses:
+=======
+>>
         '200':
           description: Replay attempted
           content:
@@ -1077,10 +1230,18 @@ paths:
         '401':
           description: Missing or invalid API key
         '403':
-          description: Insufficient permissions
+          description: >
+            Insufficient permissions, or CSRF token missing/invalid or
+            Origin/Referer not allowed for a cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Dead-letter entry not found
   /sponsor/funding/forecast:
+=======
+>>
     get:
       summary: Get Sponsor Funding Forecast
       description: >
@@ -1181,6 +1342,7 @@ paths:
         Useful for verifying endpoint reachability and HMAC signature validation
         logic without triggering real on-chain activity.
       parameters:
+        - $ref: '#/components/parameters/CsrfTokenHeader'
         - name: id
           in: path
           required: true
@@ -1190,6 +1352,8 @@ paths:
       responses:
         '200':
           description: Test delivery attempted
+=======
+>>
           content:
             application/json:
               schema:
@@ -1217,15 +1381,61 @@ paths:
                     type: integer
                     description: Round-trip time in milliseconds.
                     example: 142
+        '403':
+          description: >
+            CSRF token missing/invalid or Origin/Referer not allowed for a
+            cookie-authenticated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CsrfFailure'
         '404':
           description: Webhook not found
 components:
+  parameters:
+    CsrfTokenHeader:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      description: >
+        CSRF token bound to the caller's session. Required for state-changing
+        requests (POST, PUT, PATCH, DELETE) that authenticate via a session
+        cookie; ignored for API-key/bearer-authenticated requests. A missing,
+        malformed, or mismatched token results in `403` with error
+        `csrf_token_invalid`.
+      schema:
+        type: string
+      example: 8f3c1a2b4d5e6f70
   securitySchemes:
     ApiKeyAuth:
       type: apiKey
       in: header
       name: x-api-key
   schemas:
+    CsrfFailure:
+      type: object
+      description: >
+        Returned when a cookie-authenticated state-changing request fails CSRF
+        or Origin/Referer validation.
+      properties:
+        error:
+          type: string
+          enum: [csrf_token_invalid, origin_not_allowed]
+          description: >
+            `csrf_token_invalid` when the `X-CSRF-Token` header is missing,
+            malformed, or does not match the session; `origin_not_allowed` when
+            the `Origin` (or fallback `Referer`) header is not in the configured
+            allowlist.
+          example: csrf_token_invalid
+        reason:
+          type: string
+          description: Human-readable explanation of the rejection.
+          example: Missing or invalid CSRF token
+      required:
+        - error
+        - reason
+=======
+>>
     SimulationSummary:
       type: object
       description: Summary of a Soroban simulateTransaction result, recorded in the audit log.
@@ -2005,6 +2215,7 @@ x-idempotency:
     description: >
       An idempotency key was reused with a different request payload, or the
       original request is still in flight.
+>>
 x-transaction-limits:
   description: >
     Hard limits enforced on every submitted transaction envelope before policy

@@ -20,6 +20,7 @@ production with real user funds.
 11. [Audit logging](#11-audit-logging)
 12. [Incident response checklist](#12-incident-response-checklist)
 13. [Production checklist](#13-production-checklist)
+14. [JWT signing-key rotation](#14-jwt-signing-key-rotation)
 
 ---
 
@@ -882,3 +883,88 @@ Before going live with real user funds:
 - [ ] Incident response runbook (§10) has been reviewed by the team
 - [ ] `.env` is in `.gitignore` and no secrets are committed to version control
 - [ ] `STELLAR_NETWORK=mainnet` (not testnet) is set in the production environment
+- [ ] JWT signing keys are configured via `LUMEN_JWT_KEYS` with a rotation
+      overlap window, and the rotation procedure (§14) has been rehearsed
+
+---
+
+## 14. JWT signing-key rotation
+
+Lumen issues session JWTs signed with a symmetric HMAC secret.  To rotate the
+signing secret without invalidating every active session, the server supports
+a **key ring** of signing keys, each identified by a `kid` (key id) that is
+embedded in the JWT header.
+
+### 14.1 Configuration
+
+```bash
+# Comma-separated key definitions: <kid>:<secret>[:<expiresAt>]
+LUMEN_JWT_KEYS=2026-07:base64secretA,2026-04:base64secretB:2026-07-01T00:00:00Z
+```
+
+Each entry has the form `<kid>:<secret>[:<expiresAt>]`:
+
+| Field | Required | Description |
+|---|---|---|
+| `kid` | yes | Unique, non-empty key identifier. Must not contain `:` or `,`. |
+| `secret` | yes | HMAC signing secret (at least 32 characters). |
+| `expiresAt` | no | ISO-8601 timestamp after which the key is no longer accepted for verification. |
+
+Rules:
+
+- `kid` values must be unique; duplicate ids are a configuration error.
+- At least one key must be configured.
+- The **active** key (used to sign new tokens) is the first entry in the list
+  that has not expired.  Order the list with the newest key first.
+- Keys that have expired are ignored for verification and never selected as
+  active.
+
+When `LUMEN_JWT_KEYS` is unset, the server falls back to the legacy single
+`LUMEN_JWT_SECRET` for backwards compatibility.  In that mode tokens are
+signed and verified without a `kid` header.  The legacy fallback is intended
+for development and migration only; production deployments should use
+`LUMEN_JWT_KEYS`.
+
+### 14.2 Verification and failure semantics
+
+On each request the server reads the `kid` from the JWT header and looks up the
+matching key in the ring:
+
+| Condition | Result |
+|---|---|
+| `kid` present and matches a non-expired key | Token is verified with that key. |
+| `kid` present but unknown | Token is rejected with `401 Unauthorized` (`unknown signing key`). |
+| `kid` present but the key has expired | Token is rejected with `401 Unauthorized` (`signing key expired`). |
+| `kid` absent while `LUMEN_JWT_KEYS` is configured | Token is rejected with `401 Unauthorized` (`missing key id`). |
+| `kid` absent and only legacy `LUMEN_JWT_SECRET` is configured | Token is verified with the legacy secret. |
+| Signature does not match the resolved key | Token is rejected with `401 Unauthorized`. |
+
+Unknown or expired keys are never silently retried against other keys in the
+ring, so a compromised or retired key cannot be used to forge tokens.
+
+### 14.3 Rotation procedure
+
+1. Generate a new secret (e.g. `openssl rand -base64 48`) and choose a new
+   `kid` (a date or version string such as `2026-07` works well).
+2. Prepend the new key to `LUMEN_JWT_KEYS`, keeping the previous key in the
+   list **without** an `expiresAt` yet:
+
+   ```bash
+   LUMEN_JWT_KEYS=2026-07:<new-secret>,2026-04:<old-secret>
+   ```
+
+3. Deploy.  New tokens are signed with `2026-07`; tokens issued with `2026-04`
+   continue to verify.
+4. Wait at least the maximum JWT lifetime (the overlap window) so that all
+   tokens signed with the old key have expired naturally.
+5. Set an `expiresAt` on the old key (or remove it entirely) and redeploy:
+
+   ```bash
+   LUMEN_JWT_KEYS=2026-07:<new-secret>,2026-04:<old-secret>:2026-07-08T00:00:00Z
+   ```
+
+6. After `expiresAt` has passed, remove the old entry and redeploy.
+
+For an emergency rotation (suspected secret compromise), skip step 4: remove
+the compromised key immediately.  All sessions signed with it will be rejected
+and users will be required to sign in again.

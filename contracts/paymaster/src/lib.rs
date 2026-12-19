@@ -246,6 +246,52 @@ impl Paymaster {
             .unwrap_or(0)
     }
 
+    /// Allowlist a `(contract, function_name)` target that `sponsor` is
+    /// permitted to sponsor invocations for. Owner-only.
+    pub fn set_allowed_target(
+        env: Env,
+        sponsor: Address,
+        contract: Address,
+        function_name: Symbol,
+    ) -> Result<(), PaymasterError> {
+        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+        owner.require_auth();
+        env.storage().persistent().set(
+            &DataKey::AllowedTarget(sponsor, contract, function_name),
+            &true,
+        );
+        Ok(())
+    }
+
+    /// Remove a previously allowlisted `(contract, function_name)` target for
+    /// `sponsor`. Owner-only.
+    pub fn remove_allowed_target(
+        env: Env,
+        sponsor: Address,
+        contract: Address,
+        function_name: Symbol,
+    ) -> Result<(), PaymasterError> {
+        let owner: Address = env.storage().instance().get(&DataKey::Owner).unwrap();
+        owner.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::AllowedTarget(sponsor, contract, function_name));
+        Ok(())
+    }
+
+    /// Returns whether `sponsor` is allowlisted to sponsor `(contract, function_name)`.
+    pub fn is_allowed_target(
+        env: Env,
+        sponsor: Address,
+        contract: Address,
+        function_name: Symbol,
+    ) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AllowedTarget(sponsor, contract, function_name))
+            .unwrap_or(false)
+    }
+
     pub fn deposit(
         env: Env,
         sponsor: Address,
@@ -278,19 +324,41 @@ impl Paymaster {
         Ok(updated)
     }
 
+    /// Sponsor an invocation of `function_name` on `contract` on behalf of `user`.
+    ///
+    /// User consent: the `user` whose per-epoch allowance is consumed must
+    /// authorize this call (`user.require_auth()`), so a sponsor cannot spend
+    /// a user's allowance without the user's explicit consent. The sponsor
+    /// must also authorize the call (`sponsor.require_auth()`), and the
+    /// `(contract, function_name)` target must be allowlisted for the sponsor
+    /// via `set_allowed_target`.
     pub fn sponsor_invocation(
         env: Env,
         sponsor: Address,
         user: Address,
-        _contract: Address,
-        _function_name: Symbol,
+        contract: Address,
+        function_name: Symbol,
         token: Address,
         max_fee: i128,
     ) -> Result<i128, PaymasterError> {
         sponsor.require_auth();
+        user.require_auth();
 
         if max_fee <= 0 {
             return Err(PaymasterError::InvalidAmount);
+        }
+
+        let allowed: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AllowedTarget(
+                sponsor.clone(),
+                contract,
+                function_name,
+            ))
+            .unwrap_or(false);
+        if !allowed {
+            return Err(PaymasterError::TargetNotAllowed);
         }
 
         let deposit_key = DataKey::Deposit(sponsor.clone(), token.clone());
