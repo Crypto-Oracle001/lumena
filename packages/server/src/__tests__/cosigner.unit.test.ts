@@ -821,3 +821,171 @@ describe("CosignerService Batch Cosigning", () => {
     expect(result.rejectedCount).toBe(0);
   });
 });
+
+describe("CosignerService Approval Binding (tx hash & network)", () => {
+  const cosignerKeypair = Keypair.random();
+  const signer = new EnvSigner(cosignerKeypair.secret());
+  const client = new StellarClient({ network: "local" });
+  const userKeypair = Keypair.random();
+  const dummyAccount = new Account(userKeypair.publicKey(), "100");
+
+  const buildSignedTx = (networkPassphrase: string = Networks.STANDALONE) => {
+    const tx = new TransactionBuilder(dummyAccount, {
+      fee: BASE_FEE,
+      networkPassphrase,
+    })
+      .addOperation(
+        Operation.payment({
+          destination: Keypair.random().publicKey(),
+          asset: Asset.native(),
+          amount: "10",
+        })
+      )
+      .setTimeout(180)
+      .build();
+    tx.sign(userKeypair);
+    return tx;
+  };
+
+  const createApprovalStore = () => {
+    const used = new Set<string>();
+    return {
+      consume: async (approval: { txHash: string; network: string }) => {
+        const key = `${approval.network}:${approval.txHash}`;
+        if (used.has(key)) return false;
+        used.add(key);
+        return true;
+      },
+      size: () => used.size,
+    };
+  };
+
+  it("approves when the approval is bound to the matching transaction hash and network", async () => {
+    const policyEngine = new PolicyEngine();
+    const approvalStore = createApprovalStore();
+    const cosigner = new CosignerService({
+      client,
+      signer,
+      policyEngine,
+      approvalStore: approvalStore as never,
+    });
+
+    const tx = buildSignedTx();
+    const result = await cosigner.cosign({
+      xdr: tx.toXDR(),
+      walletAddress: userKeypair.publicKey(),
+      approval: {
+        txHash: tx.hash().toString("hex"),
+        network: Networks.STANDALONE,
+      },
+    });
+
+    expect(result.approved).toBe(true);
+    expect(result.signedXdr).toBeTruthy();
+  });
+
+  it("rejects when the approval transaction hash does not match the transaction", async () => {
+    const policyEngine = new PolicyEngine();
+    const approvalStore = createApprovalStore();
+    const cosigner = new CosignerService({
+      client,
+      signer,
+      policyEngine,
+      approvalStore: approvalStore as never,
+    });
+
+    const tx = buildSignedTx();
+    const result = await cosigner.cosign({
+      xdr: tx.toXDR(),
+      walletAddress: userKeypair.publicKey(),
+      approval: {
+        txHash: "0".repeat(64),
+        network: Networks.STANDALONE,
+      },
+    });
+
+    expect(result.approved).toBe(false);
+    expect(result.reason).toContain("transaction hash");
+  });
+
+  it("rejects when the approval network does not match the configured network", async () => {
+    const policyEngine = new PolicyEngine();
+    const approvalStore = createApprovalStore();
+    const cosigner = new CosignerService({
+      client,
+      signer,
+      policyEngine,
+      approvalStore: approvalStore as never,
+    });
+
+    const tx = buildSignedTx();
+    const result = await cosigner.cosign({
+      xdr: tx.toXDR(),
+      walletAddress: userKeypair.publicKey(),
+      approval: {
+        txHash: tx.hash().toString("hex"),
+        network: Networks.PUBLIC,
+      },
+    });
+
+    expect(result.approved).toBe(false);
+    expect(result.reason).toContain("network");
+  });
+
+  it("rejects when approval fields are missing", async () => {
+    const policyEngine = new PolicyEngine();
+    const approvalStore = createApprovalStore();
+    const cosigner = new CosignerService({
+      client,
+      signer,
+      policyEngine,
+      approvalStore: approvalStore as never,
+    });
+
+    const tx = buildSignedTx();
+    const result = await cosigner.cosign({
+      xdr: tx.toXDR(),
+      walletAddress: userKeypair.publicKey(),
+      approval: {
+        txHash: "",
+        network: "",
+      },
+    });
+
+    expect(result.approved).toBe(false);
+    expect(result.reason).toBeTruthy();
+  });
+
+  it("rejects replay attempts reusing an already consumed approval", async () => {
+    const policyEngine = new PolicyEngine();
+    const approvalStore = createApprovalStore();
+    const cosigner = new CosignerService({
+      client,
+      signer,
+      policyEngine,
+      approvalStore: approvalStore as never,
+    });
+
+    const tx = buildSignedTx();
+    const approval = {
+      txHash: tx.hash().toString("hex"),
+      network: Networks.STANDALONE,
+    };
+
+    const first = await cosigner.cosign({
+      xdr: tx.toXDR(),
+      walletAddress: userKeypair.publicKey(),
+      approval,
+    });
+    expect(first.approved).toBe(true);
+
+    const replay = await cosigner.cosign({
+      xdr: tx.toXDR(),
+      walletAddress: userKeypair.publicKey(),
+      approval,
+    });
+
+    expect(replay.approved).toBe(false);
+    expect(replay.reason).toContain("replay");
+  });
+});

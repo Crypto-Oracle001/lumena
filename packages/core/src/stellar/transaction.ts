@@ -30,9 +30,40 @@ export type TransactionBuildErrorCode =
   | "INVALID_SOURCE_ACCOUNT"
   | "INVALID_FEE_PAYER"
   | "INVALID_INNER_TRANSACTION"
+  | "MAX_OPERATIONS_EXCEEDED"
+  | "INVALID_FEE_BUMP"
   | "BUILD_FAILED";
 
 const MAX_BASE_FEE = "9223372036854775807"; // i64 max, upper bound for Stellar fees.
+
+/**
+ * Maximum number of operations allowed in a single Stellar transaction.
+ * Matches the Stellar network limit (100 operations per transaction).
+ */
+export const MAX_OPERATIONS = 100;
+
+/**
+ * Validates that an operation count does not exceed {@link MAX_OPERATIONS}.
+ *
+ * Failure semantics: throws `TransactionBuildError` with code
+ * `MAX_OPERATIONS_EXCEEDED` when the count is greater than the limit.
+ */
+function validateOperationCount(count: unknown): number {
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0) {
+    throw new TransactionBuildError(
+      "INVALID_OPERATIONS",
+      `operation count must be a non-negative integer, received ${String(count)}`,
+    );
+  }
+  if (count > MAX_OPERATIONS) {
+    throw new TransactionBuildError(
+      "MAX_OPERATIONS_EXCEEDED",
+      `transaction contains ${count} operations, exceeding the maximum of ${MAX_OPERATIONS}`,
+    );
+  }
+  return count;
+}
+=======
 
 /**
  * Validates a base fee string. Must be a positive integer string within i64 range.
@@ -203,6 +234,219 @@ export interface BuildFeeBumpOpts {
   networkPassphrase: string;
 }
 
+export interface ValidateFeeBumpTransactionOpts {
+  /** The fee-bump transaction to validate. */
+  feeBumpTransaction: FeeBumpTransaction;
+  /** The inner transaction that is expected to be wrapped. */
+  innerTransaction: Transaction;
+  /** Network passphrase the transactions must be bound to. */
+  networkPassphrase: string;
+  /**
+   * Expected source account id of the inner transaction. When omitted, the
+   * inner transaction's own source is used as the expectation.
+   */
+  expectedInnerSource?: string;
+  /** Optional fee payer public key that must have signed the outer transaction. */
+  expectedFeePayer?: string;
+}
+
+/**
+ * Validates the invariants between a fee-bump transaction and its inner
+ * transaction.
+ *
+ * Checks performed (each violation throws `TransactionBuildError` with code
+ * `INVALID_FEE_BUMP`):
+ * - The outer transaction is a fee-bump transaction.
+ * - The inner transaction source matches the expected source.
+ * - The outer fee is greater than or equal to the inner fee and within i64
+ *   bounds.
+ * - Sequence numbers align between inner and outer transactions.
+ * - The network passphrase matches the one the transactions were built for.
+ * - The operation count of the inner transaction is within limits.
+ * - Required signatures are present on the outer transaction (and the fee
+ *   payer signature when `expectedFeePayer` is provided).
+ */
+export function validateFeeBumpTransaction(
+  opts: ValidateFeeBumpTransactionOpts,
+): void {
+  if (opts === null || typeof opts !== "object") {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `validateFeeBumpTransaction options must be an object, received ${opts === null ? "null" : typeof opts}`,
+    );
+  }
+
+  const {
+    feeBumpTransaction,
+    innerTransaction,
+    networkPassphrase,
+    expectedInnerSource,
+    expectedFeePayer,
+  } = opts;
+
+  const validatedPassphrase = validateNetworkPassphrase(networkPassphrase);
+  const validatedInner = validateInnerTransaction(innerTransaction);
+
+  if (
+    feeBumpTransaction === null ||
+    typeof feeBumpTransaction !== "object"
+  ) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `feeBumpTransaction must be an object, received ${feeBumpTransaction === null ? "null" : typeof feeBumpTransaction}`,
+    );
+  }
+
+  // Outer must be a fee-bump transaction.
+  const isFeeBump =
+    typeof (feeBumpTransaction as { feeSource?: unknown }).feeSource ===
+      "string" &&
+    typeof (feeBumpTransaction as { innerTransaction?: unknown })
+      .innerTransaction === "object";
+  if (!isFeeBump) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      "outer transaction is not a fee-bump transaction",
+    );
+  }
+
+  // Inner source must match the expected source.
+  const innerSource = validatedInner.source;
+  if (typeof innerSource !== "string" || innerSource.length === 0) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      "inner transaction must expose a non-empty source account",
+    );
+  }
+  if (
+    expectedInnerSource !== undefined &&
+    innerSource !== expectedInnerSource
+  ) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `inner transaction source "${innerSource}" does not match expected source "${expectedInnerSource}"`,
+    );
+  }
+
+  // Operation count of the inner transaction must be within limits.
+  const innerOps = (validatedInner as { operations?: unknown }).operations;
+  if (!Array.isArray(innerOps)) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      "inner transaction must expose an operations array",
+    );
+  }
+  validateOperationCount(innerOps.length);
+
+  // Outer fee must be >= inner fee and within i64 bounds.
+  const outerFee = (feeBumpTransaction as { fee?: unknown }).fee;
+  const innerFee = (validatedInner as { fee?: unknown }).fee;
+  if (typeof outerFee !== "string" || !/^[0-9]+$/.test(outerFee)) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `outer fee-bump fee must be a non-negative integer string, received "${String(outerFee)}"`,
+    );
+  }
+  if (typeof innerFee !== "string" || !/^[0-9]+$/.test(innerFee)) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `inner transaction fee must be a non-negative integer string, received "${String(innerFee)}"`,
+    );
+  }
+  if (
+    outerFee.length > MAX_BASE_FEE.length ||
+    (outerFee.length === MAX_BASE_FEE.length && outerFee > MAX_BASE_FEE)
+  ) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `outer fee-bump fee exceeds maximum supported value, received "${outerFee}"`,
+    );
+  }
+  // Compare as BigInt to avoid Number precision loss.
+  if (BigInt(outerFee) < BigInt(innerFee)) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `outer fee-bump fee (${outerFee}) must be greater than or equal to inner fee (${innerFee})`,
+    );
+  }
+
+  // Sequence numbers must align.
+  const outerSeq = (feeBumpTransaction as { sequence?: unknown }).sequence;
+  const innerSeq = (validatedInner as { sequence?: unknown }).sequence;
+  if (outerSeq !== innerSeq) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      `outer sequence "${String(outerSeq)}" does not match inner sequence "${String(innerSeq)}"`,
+    );
+  }
+
+  // Network passphrase must match.
+  const outerPassphrase = (
+    feeBumpTransaction as { networkPassphrase?: unknown }
+  ).networkPassphrase;
+  if (outerPassphrase !== validatedPassphrase) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      "fee-bump transaction network passphrase does not match the expected network passphrase",
+    );
+  }
+  const innerPassphrase = (
+    validatedInner as { networkPassphrase?: unknown }
+  ).networkPassphrase;
+  if (innerPassphrase !== validatedPassphrase) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      "inner transaction network passphrase does not match the expected network passphrase",
+    );
+  }
+
+  // Required signatures must be present on the outer transaction.
+  const outerSignatures = (
+    feeBumpTransaction as { signatures?: unknown }
+  ).signatures;
+  if (!Array.isArray(outerSignatures) || outerSignatures.length === 0) {
+    throw new TransactionBuildError(
+      "INVALID_FEE_BUMP",
+      "fee-bump transaction must be signed",
+    );
+  }
+  if (expectedFeePayer !== undefined) {
+    const feeSource = (feeBumpTransaction as { feeSource?: unknown }).feeSource;
+    if (feeSource !== expectedFeePayer) {
+      throw new TransactionBuildError(
+        "INVALID_FEE_BUMP",
+        `fee-bump fee source "${String(feeSource)}" does not match expected fee payer "${expectedFeePayer}"`,
+      );
+    }
+    const hasSignature = outerSignatures.some((sig) => {
+      if (sig === null || typeof sig !== "object") return false;
+      const hint = (sig as { hint?: () => Buffer }).hint;
+      if (typeof hint !== "function") return false;
+      try {
+        const hintBuf = hint.call(sig);
+        const payerBuf = Buffer.from(
+          // Decode the public key to its raw 32-byte form for hint comparison.
+          (feeBumpTransaction as { feeSource?: string }).feeSource ?? "",
+        );
+        return (
+          Buffer.isBuffer(hintBuf) &&
+          hintBuf.length === 4 &&
+          payerBuf.length >= 4 &&
+          hintBuf.equals(payerBuf.subarray(-4))
+        );
+      } catch {
+        return false;
+      }
+    });
+    if (!hasSignature) {
+      throw new TransactionBuildError(
+        "INVALID_FEE_BUMP",
+        "fee-bump transaction is missing the required fee payer signature",
+      );
+    }
+  }
+}
+
 export function buildFeeBump(opts: BuildFeeBumpOpts): FeeBumpTransaction {
   if (opts === null || typeof opts !== "object") {
     throw new TransactionBuildError(
@@ -223,6 +467,13 @@ export function buildFeeBump(opts: BuildFeeBumpOpts): FeeBumpTransaction {
   const validatedBaseFee = validateBaseFee(baseFee);
   const validatedPassphrase = validateNetworkPassphrase(networkPassphrase);
 
+  // Enforce the maximum operation count on the inner transaction before
+  // building or signing the fee-bump envelope.
+  const innerOps = (validatedInner as { operations?: unknown }).operations;
+  if (Array.isArray(innerOps)) {
+    validateOperationCount(innerOps.length);
+  }
+
   let feeBump: FeeBumpTransaction;
   try {
     feeBump = TransactionBuilder.buildFeeBumpTransaction(
@@ -238,6 +489,15 @@ export function buildFeeBump(opts: BuildFeeBumpOpts): FeeBumpTransaction {
       err,
     );
   }
+
+  // Validate inner/outer invariants before signing the outer transaction.
+  validateFeeBumpTransaction({
+    feeBumpTransaction: feeBump,
+    innerTransaction: validatedInner,
+    networkPassphrase: validatedPassphrase,
+    expectedInnerSource: validatedInner.source,
+    expectedFeePayer: validatedKeypair.publicKey,
+  });
 
   try {
     feeBump.sign(validatedKeypair);
@@ -567,6 +827,7 @@ export function buildTransaction(opts: BuildTransactionOpts): Transaction {
 
   const validatedAccount = validateSourceAccount(sourceAccount);
   const validatedOperations = validateOperations(operations);
+  validateOperationCount(validatedOperations.length);
   const validatedBaseFee = validateBaseFee(baseFee);
   const validatedPassphrase = validateNetworkPassphrase(networkPassphrase);
   const validatedTimeout = validateTimeout(timeout);
