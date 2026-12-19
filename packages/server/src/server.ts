@@ -49,6 +49,16 @@ import {
   type TenantStore,
 } from "./middleware/auth.js";
 import { createSep10Router, type Sep10Config } from "./auth/sep10.js";
+import {
+  createJwtKeySet,
+  verifyJwtWithKeySet,
+  type JwtKeySet,
+  type JwtKeySetOptions,
+} from "./auth/jwt-keys.js";
+import {
+  createCsrfMiddleware,
+  type CsrfOriginOptions,
+} from "./middleware/csrf.js";
 import type { SequenceAllocator } from "./fee-sponsor/sequence-allocator.js";
 import {
   CosignRequestSchema,
@@ -276,6 +286,30 @@ export interface ServerOpts {
    * `/auth` router (challenge + token) is mounted.
    */
   sep10?: Sep10Config;
+  /**
+   * #634 — JWT signing-key rotation configuration. Keys are identified by
+   * `kid`; tokens signed with a retired key are rejected once it is removed
+   * from the key set. When omitted, a single key is derived from
+   * `JWT_SECRET` (legacy behaviour).
+   */
+  jwtKeySet?: JwtKeySet | JwtKeySetOptions;
+  /**
+   * #635 — Maximum accepted JWT lifetime (seconds). Tokens whose `exp - iat`
+   * exceeds this bound are rejected. Defaults to `JWT_MAX_LIFETIME_SECONDS`
+   * or 3600.
+   */
+  jwtMaxLifetimeSeconds?: number;
+  /**
+   * #635 — Maximum tolerated clock skew (seconds) when validating `nbf`/`exp`.
+   * Bounded to a small maximum. Defaults to `JWT_CLOCK_SKEW_SECONDS` or 30.
+   */
+  jwtClockSkewSeconds?: number;
+  /**
+   * #636 — CSRF and Origin enforcement for cookie-authenticated sessions.
+   * When omitted, defaults are derived from the CORS allowlist and
+   * `CSRF_ORIGINS`/`CSRF_ENABLED` environment variables.
+   */
+  csrf?: CsrfOriginOptions;
   /**
    * #519 — multi-network registry. When provided, each tenant/API key resolves
    * to its own Horizon/RPC/passphrase/sponsor configuration so a single
@@ -787,7 +821,37 @@ return 1
     resolveNetworkPassphrase: (req: Request) =>
       resolveNetworkForRequest(req).config.networkPassphrase,
   });
-  const rbac = createRbacMiddleware(opts.rbac);
+  const rbac = createRbacMiddleware({
+    ...opts.rbac,
+    jwtKeySet: jwtKeySetInstance,
+    maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+    clockSkewSeconds: opts.jwtClockSkewSeconds,
+  });
+
+  // #634/#635 — JWT key set with `kid` rotation plus lifetime/skew bounds.
+  // Shared by the RBAC middleware and the audit WebSocket upgrade path so both
+  // enforce the same key and claim constraints.
+  const jwtKeySet: JwtKeySet = createJwtKeySet({
+    ...(opts.jwtKeySet instanceof Object && "verify" in opts.jwtKeySet
+      ? {}
+      : (opts.jwtKeySet as JwtKeySetOptions | undefined)),
+    secret: process.env.JWT_SECRET,
+    maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+    clockSkewSeconds: opts.jwtClockSkewSeconds,
+  });
+  const jwtKeySetInstance =
+    opts.jwtKeySet instanceof Object && "verify" in opts.jwtKeySet
+      ? (opts.jwtKeySet as JwtKeySet)
+      : jwtKeySet;
+
+  // #636 — CSRF + Origin checks for cookie-authenticated sessions. Only
+  // requests that actually carry the session cookie are subject to the check,
+  // so API-key and bearer-token clients are unaffected.
+  const csrfMiddleware = createCsrfMiddleware({
+    ...opts.csrf,
+    allowedOrigins: opts.csrf?.allowedOrigins ?? currentCorsOrigins,
+  });
+  app.use(csrfMiddleware);
 
   app.use("/docs", swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
@@ -2065,12 +2129,17 @@ return 1
         }
       }
 
-      // 2. Check RBAC / JWT claims if configured
-      if (!authenticated && (opts.rbac || jwtSecret)) {
+      // 2. Check RBAC / JWT claims if configured. #634/#635 — verification uses
+      // the shared key set so rotated `kid`s and lifetime/skew bounds apply.
+      if (!authenticated && (opts.rbac || jwtSecret || opts.jwtKeySet)) {
         if (!req.headers.authorization && providedKey) {
           req.headers.authorization = `Bearer ${providedKey}`;
         }
-        const claims = parseClaims(req as Request);
+        const claims = parseClaims(req as Request, {
+          keySet: jwtKeySetInstance,
+          maxLifetimeSeconds: opts.jwtMaxLifetimeSeconds,
+          clockSkewSeconds: opts.jwtClockSkewSeconds,
+        });
         if (claims) {
           const permissions = ROLE_PERMISSIONS[claims.role] ?? [];
           if (permissions.includes("audit:read")) {
@@ -2124,7 +2193,7 @@ return 1
       }
 
       // 4. If no authentication is configured at all, pass through
-      if (!expectedApiKey && !opts.rbac && !jwtSecret && !tenantStore) {
+      if (!expectedApiKey && !opts.rbac && !jwtSecret && !opts.jwtKeySet && !tenantStore) {
         authenticated = true;
       }
 

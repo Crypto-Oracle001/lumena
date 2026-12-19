@@ -28,6 +28,26 @@ export interface JwtKeySet {
   keys: JwtKey[];
 }
 
+/**
+ * Verification options for {@link verifyJwtWithKeySet}.
+ *
+ * - `maxLifetimeSeconds`: maximum allowed `exp - iat` span. Tokens whose
+ *   lifetime exceeds this bound are rejected. Defaults to 24 hours.
+ * - `clockSkewSeconds`: bounded tolerance applied to `nbf`/`exp` checks.
+ *   Defaults to 60 seconds and is clamped to `MAX_CLOCK_SKEW_SECONDS`.
+ */
+export interface JwtVerifyOptions {
+  maxLifetimeSeconds?: number;
+  clockSkewSeconds?: number;
+}
+
+/** Default maximum token lifetime (24 hours). */
+export const DEFAULT_MAX_JWT_LIFETIME_SECONDS = 24 * 60 * 60;
+/** Default clock skew tolerance (60 seconds). */
+export const DEFAULT_CLOCK_SKEW_SECONDS = 60;
+/** Hard upper bound for clock skew tolerance (5 minutes). */
+export const MAX_CLOCK_SKEW_SECONDS = 5 * 60;
+
 const KID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
 function parseExpiry(raw: string | undefined): number | undefined {
@@ -149,13 +169,27 @@ export function signJwt(
 
 /**
  * Verify a token against any active key. When the header carries a `kid` only
- * that key is tried; otherwise every active key is tried in order.
- * Returns the decoded payload, or null when the token is invalid or expired.
+ * that key is tried (an unknown or expired `kid` is rejected); otherwise every
+ * active key is tried in order for backwards compatibility.
+ *
+ * Lifetime and clock-skew enforcement:
+ * - `exp` is required and must be a finite number; tokens without `exp` are
+ *   rejected.
+ * - If `iat` is present it must be a finite number and `exp - iat` must not
+ *   exceed `maxLifetimeSeconds` (default 24h).
+ * - `exp` is checked with `nowSeconds >= exp + clockSkewSeconds` (expired).
+ * - `nbf`, when present, is checked with `nowSeconds < nbf - clockSkewSeconds`
+ *   (not yet valid).
+ * - `clockSkewSeconds` is clamped to `[0, MAX_CLOCK_SKEW_SECONDS]`.
+ *
+ * Returns the decoded payload, or null when the token is invalid, expired,
+ * not yet valid, or exceeds the maximum lifetime.
  */
 export function verifyJwtWithKeySet(
   token: string,
   keySet: JwtKeySet,
   nowSeconds = Math.floor(Date.now() / 1000),
+  options: JwtVerifyOptions = {},
 ): Record<string, unknown> | null {
   const parts = token.split('.');
   if (parts.length !== 3) {
@@ -191,12 +225,41 @@ export function verifyJwtWithKeySet(
   } catch {
     return null;
   }
-
-  if (typeof payload.exp === 'number' && nowSeconds >= payload.exp) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return null;
   }
-  if (typeof payload.nbf === 'number' && nowSeconds < payload.nbf) {
+
+  const maxLifetimeSeconds =
+    typeof options.maxLifetimeSeconds === 'number' && Number.isFinite(options.maxLifetimeSeconds) && options.maxLifetimeSeconds > 0
+      ? options.maxLifetimeSeconds
+      : DEFAULT_MAX_JWT_LIFETIME_SECONDS;
+  const rawSkew =
+    typeof options.clockSkewSeconds === 'number' && Number.isFinite(options.clockSkewSeconds)
+      ? options.clockSkewSeconds
+      : DEFAULT_CLOCK_SKEW_SECONDS;
+  const clockSkewSeconds = Math.min(Math.max(rawSkew, 0), MAX_CLOCK_SKEW_SECONDS);
+
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
     return null;
+  }
+  if (payload.iat !== undefined) {
+    if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) {
+      return null;
+    }
+    if (payload.exp - payload.iat > maxLifetimeSeconds) {
+      return null;
+    }
+  }
+  if (nowSeconds >= payload.exp + clockSkewSeconds) {
+    return null;
+  }
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf)) {
+      return null;
+    }
+    if (nowSeconds < payload.nbf - clockSkewSeconds) {
+      return null;
+    }
   }
   return payload;
 }

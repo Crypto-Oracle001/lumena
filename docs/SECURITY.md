@@ -111,6 +111,63 @@ Run `pnpm audit` regularly and update dependencies promptly when security adviso
 
 **Caveat:** JavaScript runtimes cannot guarantee memory zeroisation. The garbage collector may copy buffers, strings are immutable and cannot be overwritten, and the engine may retain copies in registers, caches, or heap snapshots. Best-effort zeroisation narrows the exposure window but does not eliminate it — treat process memory as potentially recoverable and prefer hardware-backed signers (`AwsKmsSigner`, `GcpKmsSigner`, `VaultSigner`) for keys protecting real funds.
 
+### 8. Rotate JWT Signing Keys with `kid`
+
+Lumen supports signing-key rotation for JWTs using the standard `kid` (key ID) header so that keys can be rolled without invalidating active sessions.
+
+**Configuration**
+
+- Provide a key set of one or more signing keys, each with a unique `kid` and its secret/private key material. The first key (or the key explicitly marked as active) is used to sign new tokens.
+- Tokens are always signed with a `kid` header identifying the key that produced them.
+- Verification resolves the key by the token's `kid` header. Tokens without a `kid` are rejected once rotation is enabled (unless a single legacy key is explicitly configured for backwards compatibility).
+
+**Rotation procedure**
+
+1. Add the new key to the key set (with a new `kid`) while keeping the previous key(s) available for verification.
+2. Switch the active signing key to the new `kid`.
+3. Wait at least the maximum token lifetime (see below) so all previously issued tokens have expired.
+4. Remove the retired key from the key set.
+
+**Failure semantics**
+
+- Unknown or missing `kid` → token is rejected as invalid (verification failure), never silently verified against an arbitrary key.
+- Duplicate `kid` values in the key set → configuration error at startup.
+- Key material is never logged; only `kid` identifiers may appear in logs.
+
+### 9. Enforce Maximum JWT Lifetime and Bounded Clock Skew
+
+To limit the blast radius of a leaked token, Lumen enforces an upper bound on token lifetime and a bounded tolerance for clock skew.
+
+**Configuration**
+
+- **Maximum lifetime**: tokens whose `exp - iat` (or `exp - nbf`) exceeds the configured maximum are rejected, even if the signature is valid. Configure a conservative maximum (for example, 15 minutes for access tokens) and issue short-lived tokens with refresh.
+- **Clock skew**: verification allows a small, bounded skew (default: a few seconds, e.g. 30–60s) when checking `nbf` and `exp`. The skew is capped at a hard upper bound; configuring a larger value is rejected as a configuration error.
+
+**Failure semantics**
+
+- Token with `exp` in the past (beyond the allowed skew) → rejected as expired.
+- Token with `nbf` in the future (beyond the allowed skew) → rejected as not yet valid.
+- Token whose lifetime exceeds the configured maximum → rejected as invalid, regardless of signature validity.
+- Missing `exp` → rejected (tokens must be time-bounded).
+- Invalid/negative skew configuration → configuration error at startup.
+
+### 10. CSRF and Origin Checks for Cookie-Authenticated Sessions
+
+When sessions are carried in cookies, Lumen requires both CSRF protection and Origin validation to prevent cross-site request forgery.
+
+**Configuration**
+
+- **Origin check**: configure an explicit allowlist of trusted origins. Requests to state-changing endpoints (non-`GET`/`HEAD`/`OPTIONS`) must carry an `Origin` (or `Referer`) header matching the allowlist. Requests with a missing or mismatched origin are rejected.
+- **CSRF token**: issue a per-session CSRF token (double-submit cookie or synchronizer token) and require it on state-changing requests via a dedicated header (e.g. `X-CSRF-Token`). The token must match the session-bound value using a constant-time comparison.
+- **Cookie attributes**: session cookies must be set with `HttpOnly`, `Secure` (in production), and an appropriate `SameSite` policy (`Lax` or `Strict`).
+
+**Failure semantics**
+
+- Missing or mismatched `Origin`/`Referer` on a state-changing request → `403 Forbidden`.
+- Missing or invalid CSRF token → `403 Forbidden`; the session is not mutated.
+- Safe methods (`GET`, `HEAD`, `OPTIONS`) are exempt from CSRF token checks but still subject to origin checks where applicable.
+- Origin allowlist entries must be exact scheme + host (+ port); wildcard or malformed entries are rejected as a configuration error at startup.
+
 ---
 
 ## Disclosure Policy
